@@ -11,6 +11,7 @@ import { registerChangelogTools } from './tools/changelog.js';
 import { registerPlatformTools } from './tools/platforms.js';
 import { registerFrameTools } from './tools/frames.js';
 import { registerHelperQueryTools } from './tools/helper_query.js';
+import { registerCommentTools } from './tools/comments.js';
 
 export interface ServerConfig {
   backendUrl: string;
@@ -33,6 +34,7 @@ export function createMcpServer(config: ServerConfig): McpServer {
   registerDraftTools(server, client);         // 草稿
   registerPublishTools(server, client);       // 发布（与网页同链路）
   registerHelperQueryTools(server, client);   // 发布辅助查询（热点/音乐/合集/位置）
+  registerCommentTools(server, client);
   registerSettingsTools(server, client);      // 设置
   registerTaskTools(server, client);          // 任务
   registerPublishExtraTools(server, client);  // 历史/统计/模板
