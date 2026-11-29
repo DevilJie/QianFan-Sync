@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
@@ -39,6 +41,14 @@ _BILI_TOPIC_API = "https://member.bilibili.com/x/vupre/web/topic/type/v2"
 # 话题搜索接口(2026-11-07 投稿页「搜索更多话题」弹层抓包确认:
 # GET keywords/page_size/offset 三参数,无 wbi 签名,登录 cookie 即可)
 _BILI_TOPIC_SEARCH_API = "https://member.bilibili.com/x/vupre/web/topic/search"
+_BILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view"
+_BILI_REPLY_LIST_API = "https://api.bilibili.com/x/v2/reply"
+_BILI_REPLY_ADD_API = "https://api.bilibili.com/x/v2/reply/add"
+_BILI_REPLY_TOP_API = "https://api.bilibili.com/x/v2/reply/top"
+_BILI_PLATFORM_TYPE = 5
+_BILI_REPLY_NOT_FOUND_CODE = -404
+_BVID_RE = re.compile(r"^BV[0-9A-Za-z]+$")
+_PIN_RETRY_DELAYS = (2.0, 3.0, 4.0)
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -46,25 +56,70 @@ _UA = (
 )
 
 
+@dataclass(frozen=True)
+class _BiliAuth:
+    cookie_header: str
+    csrf: str
+    uid: str
+
+
+def _load_bili_auth(cookie_path: str) -> _BiliAuth:
+    try:
+        state = json.loads(Path(cookie_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError) as exc:
+        raise ValueError("B站 Cookie 文件不存在或无法解析") from exc
+
+    if not isinstance(state, dict) or not isinstance(state.get("cookies"), list):
+        raise ValueError("B站 Cookie 文件格式无效")
+
+    bili_cookies = [
+        c for c in state["cookies"]
+        if isinstance(c, dict) and "bilibili" in str(c.get("domain") or "") and c.get("name")
+    ]
+    cookie_map = {str(c["name"]): str(c.get("value") or "") for c in bili_cookies}
+    sessdata = cookie_map.get("SESSDATA", "").strip()
+    csrf = cookie_map.get("bili_jct", "").strip()
+    if not sessdata or not csrf:
+        raise ValueError("B站 Cookie 缺少 SESSDATA 或 bili_jct，请重新登录")
+
+    cookie_header = "; ".join(f"{c['name']}={c.get('value', '')}" for c in bili_cookies)
+    uid = cookie_map.get("DedeUserID", "").strip()
+    return _BiliAuth(cookie_header=cookie_header, csrf=csrf, uid=uid)
+
+
+def _bili_video_headers(bvid: str, auth: _BiliAuth) -> dict[str, str]:
+    return {
+        "Cookie": auth.cookie_header,
+        "User-Agent": _UA,
+        "Referer": f"https://www.bilibili.com/video/{bvid}/",
+        "Origin": "https://www.bilibili.com",
+    }
+
+
 def _get_cookie_path(cookie_file: str) -> str:
     """获取 cookie 文件的完整路径。"""
     return str(Path(BASE_DIR / "cookiesFile" / cookie_file))
 
 
-def _get_account_cookie_file(account_id: str) -> str | None:
-    """从数据库按账号 id 取 cookie 文件名;account_id 为空则取任一 B 站账号。"""
+def _get_account_cookie_file(account_id: str | int | None) -> str | None:
+    """从数据库按账号 id 取 B 站 cookie 文件名;account_id 为空则取任一 B 站账号。"""
     conn = sqlite3.connect(str(Path(BASE_DIR / "db" / "database.db")))
-    cursor = conn.cursor()
-    if account_id:
-        cursor.execute("SELECT filePath FROM user_info WHERE id = ?", (account_id,))
-    else:
-        # type=5 为 B 站
-        cursor.execute("SELECT filePath FROM user_info WHERE type = 5 LIMIT 1")
-    row = cursor.fetchone()
-    conn.close()
-    if not row:
-        return None
-    return row[0]
+    try:
+        cursor = conn.cursor()
+        if account_id is not None and str(account_id).strip() != "":
+            cursor.execute(
+                "SELECT filePath FROM user_info WHERE id = ? AND type = ?",
+                (account_id, _BILI_PLATFORM_TYPE),
+            )
+        else:
+            cursor.execute(
+                "SELECT filePath FROM user_info WHERE type = ? LIMIT 1",
+                (_BILI_PLATFORM_TYPE,),
+            )
+        row = cursor.fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
 
 
 def _bili_api_get(url: str, cookie_path: str) -> dict:
@@ -266,3 +321,168 @@ def search_topics():
     except Exception as e:
         logger.error(f"[话题搜索] 异常: {e}", exc_info=True)
         return jsonify({"code": 500, "msg": str(e)}), 500
+
+
+@bilibili_bp.route('/comments', methods=['POST'])
+def post_comment():
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"code": 400, "msg": "请求体必须为 JSON 对象"}), 400
+
+    raw_bvid = payload.get("bvid")
+    bvid = raw_bvid.strip() if isinstance(raw_bvid, str) else ""
+    if not _BVID_RE.match(bvid):
+        return jsonify({"code": 400, "msg": "bvid 格式无效，需为 BV 开头的视频号"}), 400
+
+    raw_message = payload.get("message")
+    message = raw_message.strip() if isinstance(raw_message, str) else ""
+    if not message or len(message) > 1000:
+        return jsonify({"code": 400, "msg": "message 必须为 1–1000 字的非空字符串"}), 400
+
+    raw_account_id = payload.get("account_id")
+    if raw_account_id is None:
+        account_id: str | int | None = None
+    elif isinstance(raw_account_id, bool) or not isinstance(raw_account_id, (str, int)):
+        return jsonify({"code": 400, "msg": "account_id 必须为字符串或整数"}), 400
+    elif isinstance(raw_account_id, str):
+        account_id = raw_account_id.strip() or None
+    else:
+        account_id = raw_account_id
+
+    pin = payload.get("pin", False)
+    if not isinstance(pin, bool):
+        return jsonify({"code": 400, "msg": "pin 必须为布尔值"}), 400
+
+    try:
+        cookie_file = _get_account_cookie_file(account_id)
+        if not cookie_file:
+            return jsonify({"code": 404, "msg": "没有可用的 B 站账号"}), 404
+
+        try:
+            auth = _load_bili_auth(_get_cookie_path(cookie_file))
+        except ValueError as exc:
+            return jsonify({"code": 400, "msg": str(exc)}), 400
+
+        headers = _bili_video_headers(bvid, auth)
+        view_resp = requests.get(
+            _BILI_VIEW_API,
+            params={"bvid": bvid},
+            headers=headers,
+            timeout=15,
+        )
+        view_resp.raise_for_status()
+        view_body = view_resp.json()
+        view_data = view_body.get("data") or {}
+        if view_body.get("code") != 0 or not view_data.get("aid"):
+            msg = f"获取 B 站视频信息失败: code={view_body.get('code')} {view_body.get('message', '')}".strip()
+            logger.error(f"[B站评论] {msg} bvid={bvid}")
+            return jsonify({"code": 502, "msg": msg}), 502
+
+        aid = int(view_data["aid"])
+        owner_mid = str((view_data.get("owner") or {}).get("mid") or "")
+
+        if pin and auth.uid and owner_mid and owner_mid != auth.uid:
+            return jsonify({"code": 403, "msg": "仅支持置顶当前 B 站账号本人稿件下的评论"}), 403
+
+        if pin:
+            reply_resp = requests.get(
+                _BILI_REPLY_LIST_API,
+                params={"type": 1, "oid": aid, "pn": 1, "ps": 5, "sort": 2},
+                headers=headers,
+                timeout=15,
+            )
+            reply_resp.raise_for_status()
+            reply_body = reply_resp.json()
+            if reply_body.get("code") == 0:
+                top = ((reply_body.get("data") or {}).get("upper") or {}).get("top")
+                if isinstance(top, dict) and top.get("rpid") is not None:
+                    top_message = ((top.get("content") or {}).get("message") or "").strip()
+                    if top_message == message:
+                        return jsonify({
+                            "code": 200,
+                            "data": {
+                                "bvid": bvid,
+                                "aid": aid,
+                                "rpid": int(top["rpid"]),
+                                "pinned": True,
+                                "already_pinned": True,
+                                "message": message,
+                            },
+                        })
+
+        add_resp = requests.post(
+            _BILI_REPLY_ADD_API,
+            data={
+                "type": 1,
+                "oid": aid,
+                "message": message,
+                "plat": 1,
+                "csrf": auth.csrf,
+            },
+            headers=headers,
+            timeout=15,
+        )
+        add_resp.raise_for_status()
+        add_body = add_resp.json()
+        rpid_raw = (add_body.get("data") or {}).get("rpid")
+        if add_body.get("code") != 0 or rpid_raw is None:
+            msg = f"B 站发表评论失败: code={add_body.get('code')} {add_body.get('message', '')}".strip()
+            logger.error(f"[B站评论] {msg} bvid={bvid}")
+            return jsonify({"code": 500, "msg": msg}), 500
+
+        rpid = int(rpid_raw)
+
+        if pin:
+            top_body: dict = {}
+            try:
+                for delay in _PIN_RETRY_DELAYS:
+                    if delay > 0:
+                        time.sleep(delay)
+                    top_resp = requests.post(
+                        _BILI_REPLY_TOP_API,
+                        data={
+                            "type": 1,
+                            "oid": aid,
+                            "rpid": rpid,
+                            "action": 1,
+                            "csrf": auth.csrf,
+                        },
+                        headers=headers,
+                        timeout=15,
+                    )
+                    top_resp.raise_for_status()
+                    top_body = top_resp.json()
+                    if top_body.get("code") != _BILI_REPLY_NOT_FOUND_CODE:
+                        break
+            except Exception as exc:
+                logger.error(f"[B站评论] 置顶异常: {exc} bvid={bvid} rpid={rpid}", exc_info=True)
+                return jsonify({
+                    "code": 500,
+                    "msg": f"评论已发表但置顶失败: {exc}",
+                    "data": {"bvid": bvid, "aid": aid, "rpid": rpid, "pinned": False},
+                }), 500
+
+            if top_body.get("code") != 0:
+                msg = f"评论已发表但置顶失败: code={top_body.get('code')} {top_body.get('message', '')}".strip()
+                logger.error(f"[B站评论] {msg} bvid={bvid} rpid={rpid}")
+                return jsonify({
+                    "code": 500,
+                    "msg": msg,
+                    "data": {"bvid": bvid, "aid": aid, "rpid": rpid, "pinned": False},
+                }), 500
+
+        logger.info(f"[B站评论] 成功 bvid={bvid} aid={aid} rpid={rpid} pinned={pin}")
+        return jsonify({
+            "code": 200,
+            "data": {
+                "bvid": bvid,
+                "aid": aid,
+                "rpid": rpid,
+                "pinned": pin,
+                "already_pinned": False,
+                "message": message,
+            },
+        })
+    except Exception as exc:
+        logger.error(f"[B站评论] 异常: {exc} bvid={bvid}", exc_info=True)
+        return jsonify({"code": 500, "msg": str(exc)}), 500

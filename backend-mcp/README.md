@@ -4,7 +4,7 @@
 
 ## 功能
 
-共 **61 个工具**，覆盖后端全量能力（与网页发布同链路）：
+共 **62 个工具**，覆盖后端全量能力（与网页发布同链路）：
 
 ### 平台与自描述（3）
 - `platform_list` — 全部平台清单 + 各平台发布配置元数据（声明字段选项/联动规则/定时约束）。**发布前必查**
@@ -36,6 +36,9 @@
 - 快手：`kuaishou_music_search`
 - 合集：`platform_collections`（B站/微博/公众号/视频号/小红书）
 - `alipay_compilation_search` / `toutiao_compilation_search` / `vivo_search_position`
+
+### 评论互动（1）
+- `bilibili_comment_post` — 在 B 站已过审视频下发表评论（可选自动置顶，同内容已置顶时幂等返回）
 
 ### 任务/历史/设置/日志（13）
 - `task_list` / `task_get_status` / `task_cancel` / `task_cancel_batch` / `task_retry` / `task_stream`
