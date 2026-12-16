@@ -394,7 +394,10 @@ def get_frame_image_path(
             cmd, capture_output=True, text=True, check=True,
             encoding="utf-8", errors="replace",
         )
-        return str(hd_path)
+        if hd_path.is_file() and hd_path.stat().st_size > 0:
+            return str(hd_path)
+        logger.warning("HD frame output empty/missing at {}s: {}", seconds, hd_path)
+        return None
     except subprocess.CalledProcessError as exc:
         logger.error("Failed to extract HD frame at {}s: {}", seconds, exc)
         return None

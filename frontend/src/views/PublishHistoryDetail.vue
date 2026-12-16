@@ -115,7 +115,7 @@
                   <span v-if="selectedItem.duration"> · 耗时 {{ formatDuration(selectedItem.duration) }}</span>
                 </span>
                 <div class="hero-actions">
-                  <el-button v-if="selectedItem.status === 'failed' && batch.type === 'video' && selectedAccount"
+                  <el-button v-if="['failed', 'cancelled', 'success'].includes(selectedItem.status) && batch.type === 'video' && selectedAccount"
                     type="primary" size="small" @click="retryFailedVideo">重新发布</el-button>
                   <el-button
                     v-if="isActiveStatus(selectedItem.status)"

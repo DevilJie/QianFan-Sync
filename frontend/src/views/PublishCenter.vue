@@ -92,7 +92,19 @@
 
           <!-- Cover Section -->
           <div class="media-section cover-section">
-            <div class="section-label">封面</div>
+            <div class="cover-section-header">
+              <div class="section-label">封面</div>
+              <el-button
+                v-if="missingCoverCount > 0"
+                size="small"
+                type="primary"
+                plain
+                :loading="batchAutoCovering"
+                @click="fillMissingAutoCovers"
+              >
+                {{ batchAutoCovering ? '正在生成默认封面...' : `一键自动补齐封面 (${missingCoverCount})` }}
+              </el-button>
+            </div>
             <div class="cover-grid" data-tour="cover-grid">
               <CoverCard
                 label="竖版封面"
@@ -182,7 +194,7 @@
                 type="textarea"
                 :rows="5"
                 placeholder="请输入描述..."
-                :maxlength="currentPlatformConfig.key === 'dayu' ? 200 : 2000"
+                :maxlength="currentDescMaxLength"
                 show-word-limit
               />
             </div>
@@ -1088,7 +1100,17 @@
 
 <script setup>
 import { historyApi } from '@/api/v2'
-import { historyVideoSnapshot, limitTags } from '@/utils/publishPreferences'
+import {
+  historyVideoSnapshot,
+  limitTags,
+  sanitizeOverrideMedia,
+  applyOneClickTemplate,
+} from '@/utils/publishPreferences'
+import {
+  mergeAccountFormSettings,
+  computeNextAccountOverride,
+  resolveActiveSelectionAfterAccountChange,
+} from '@/utils/accountOverrideSync'
 import { ref, reactive, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
 import { Upload, Picture, VideoCameraFilled, Delete, Document, WarningFilled, InfoFilled, MagicStick, Setting, Promotion, UserFilled, Close, Plus, Guide } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -1099,7 +1121,7 @@ import { getFileUrl } from '@/utils/storage'
 import { http } from '@/utils/request'
 import { accountApi } from '@/api/account'
 import { platformList, getPlatformByKey, platformKeyToId, platformNameToKey } from '@/config/platforms'
-import { validateVideoForPlatform, validateTitleForPlatform, validateDescForPlatform, countCharsWithEmoji } from '@/config/videoLimits'
+import { VIDEO_LIMITS, validateVideoForPlatform, validateTitleForPlatform, validateDescForPlatform, countCharsWithEmoji } from '@/config/videoLimits'
 import { publishGuideSteps, GUIDE_KEYS, isGuideDone, markGuideDone } from '@/config/guides'
 
 import AccountSidebar from '@/components/AccountSidebar.vue'
@@ -1191,6 +1213,11 @@ const currentPlatformConfig = computed(() =>
   selectedPlatform.value ? getPlatformByKey(selectedPlatform.value) : null
 )
 
+const currentDescMaxLength = computed(() => {
+  const max = VIDEO_LIMITS[currentPlatformConfig.value?.key]?.maxDescLength
+  return max && Number.isFinite(max) ? max : 2000
+})
+
 // ========== Public Config ==========
 const commonConfig = reactive({
   videoLandscape: null,
@@ -1211,6 +1238,7 @@ const coverLandscapeActiveRatio = ref('4:3')    // 横版卡：默认 4:3
 // 用 cropping=true 让 CoverCard 显示「裁剪中…」反馈，避免用户以为没响应
 const isCoverCropping = ref(false)
 const coverCropStage = ref('')         // 'extracting' | 'saving'
+const batchAutoCovering = ref(false)
 
 // 平台级覆写（spec §3.3）—— 公共区域的媒体字段覆写
 const platformOverrides = reactive({})         // { [platformKey]: { coverPortrait, coverLandscape, videoPortrait, videoLandscape } }
@@ -1808,23 +1836,9 @@ function getMergedSettings() {
   if (!platformKey) return {}
   const platform = platformConfigs[platformKey] || {}
   if (selectedAccountId.value) {
-    const override = accountOverrides[selectedAccountId.value]
-    if (override && Object.keys(override).length > 0) {
-      // 过滤媒体字段:它们由 currentEditTarget 管理,不应该进 form,
-      // 否则 watch(form) 的 diff 会把 null 写回 accountOverrides,覆盖已选的视频/封面
-      const pickFormFields = (obj) => Object.fromEntries(
-        Object.entries(obj).filter(([k, v]) => !MEDIA_KEYS.has(k))
-      )
-      return {
-        ...pickFormFields(platform),
-        ...Object.fromEntries(
-          Object.entries(pickFormFields(override))
-            .filter(([_, v]) => v !== undefined && v !== '' && v !== false)
-        ),
-      }
-    }
+    return mergeAccountFormSettings(platform, accountOverrides[selectedAccountId.value], MEDIA_KEYS)
   }
-  return { ...platform }
+  return mergeAccountFormSettings(platform, null, MEDIA_KEYS)
 }
 
 // 把 form 同步到「当前选中层级」的合并值（平台/账号切换、视频切换后调用）
@@ -1866,7 +1880,7 @@ watch(() => form.xhsSourceType, (val) => {
   }
 })
 
-watch(form, (newVal) => {
+function syncFormToCurrentTarget() {
   const platformKey = selectedPlatform.value
   if (!platformKey) return
   if (!platformConfigs[platformKey]) {
@@ -1875,28 +1889,29 @@ watch(form, (newVal) => {
   const platform = platformConfigs[platformKey]
 
   if (selectedAccountId.value) {
-    const diff = {}
-    for (const key of Object.keys(newVal)) {
-      // 跳过媒体字段:它们由 currentEditTarget 管理,不属于 form 表单字段
-      if (MEDIA_KEYS.has(key)) continue
-      if (newVal[key] !== platform[key]) {
-        diff[key] = newVal[key]
+    const existing = accountOverrides[selectedAccountId.value]
+    const next = computeNextAccountOverride(form, platform, existing, MEDIA_KEYS)
+    if (JSON.stringify(next || {}) !== JSON.stringify(existing || {})) {
+      if (next) {
+        accountOverrides[selectedAccountId.value] = next
+      } else if (existing) {
+        delete accountOverrides[selectedAccountId.value]
       }
     }
-    // 用 merge 而不是 replace：保留已上传的视频/封面/图片等媒体字段
-    // （这些字段不在 form 里，diff 不会包含它们）
-    const existing = accountOverrides[selectedAccountId.value]
-    if (Object.keys(diff).length > 0) {
-      accountOverrides[selectedAccountId.value] = existing
-        ? { ...existing, ...diff }
-        : { ...diff }
-    }
-    // diff 为空时不要 delete！媒体字段可能还在
   } else {
-    for (const key of Object.keys(newVal)) {
-      platform[key] = newVal[key]
+    for (const key of Object.keys(form)) {
+      if (MEDIA_KEYS.has(key)) continue
+      const val = form[key]
+      const cloned = Array.isArray(val) ? [...val] : val
+      if (JSON.stringify(cloned) !== JSON.stringify(platform[key])) {
+        platform[key] = cloned
+      }
     }
   }
+}
+
+watch(form, () => {
+  syncFormToCurrentTarget()
 }, { deep: true })
 
 function getAccountName(accountId) {
@@ -1906,6 +1921,9 @@ function getAccountName(accountId) {
 
 function resetAccountOverride(accountId) {
   delete accountOverrides[accountId]
+  if (selectedAccountId.value === accountId) {
+    syncFormToMergedSettings()
+  }
   ElMessage.success('已恢复为渠道默认设置')
 }
 
@@ -2692,82 +2710,137 @@ async function onVideosAdded(responses) {
   ElMessage.success(`已添加 ${list.length} 个视频（已继承当前配置）`)
   // 切到最后添加的视频
   switchVideo(videoQueue.value.length - 1)
-  // 后台为每个新视频抽帧选默认封面
-  for (let k = 0; k < list.length; k++) {
-    autoCoverForVideo(firstNewIndex + k, list[k])
-  }
+  // 后台并发受控为每个新视频生成默认封面（避免一次起几十路抽帧挤爆）
+  runAutoCoversBatch(list, 3)
 }
 
 // —— 自动默认封面 ——
-// 选帧策略：优先「前面 1~5 秒」窗口内最接近 3s 的帧（避开 0s 处常见黑帧/
-// 转场，也符合封面取片头画面的习惯）；视频过短没有该区间帧时退回第一帧。
-function pickAutoCoverFrame(frames) {
-  const inWindow = frames.filter(f => f.seconds >= 1 && f.seconds <= 5)
-  if (inWindow.length > 0) {
-    return inWindow.reduce((best, f) =>
-      Math.abs(f.seconds - 3) < Math.abs(best.seconds - 3) ? f : best)
-  }
-  return frames[0]
-}
-
-// 公共：等待抽帧完成 → 取「前面 1~5 秒」中最接近 3s 的帧 → save-cover 生成 4 比例封面。失败返回 null。
-// onStage?: (stage: 'extracting' | 'saving') => void — 通知调用方当前阶段，
-// 用于 CoverCard「裁剪中…」文案展示。
-async function fetchAutoCovers(materialId, onStage) {
+// 公共：直接定位单帧 → save-cover 生成 4 比例封面（无需等待整视频 1fps 全量抽帧）。失败返回 null。
+async function fetchAutoCovers(materialId, onStage, duration = 0) {
   if (!materialId) return null
-  try {
-    onStage?.('extracting')
-    let frames = []
-    for (let attempt = 0; attempt < 15; attempt++) {
-      try {
-        const resp = await frameApi.getFrames(materialId)
-        const data = resp?.data || {}
-        frames = data.frames || []
-        if (data.status === 'done' && frames.length > 0) break
-      } catch { /* 素材探测中等，继续重试 */ }
-      await frameApi.extractFrames(materialId).catch(() => {})
-      await new Promise(r => setTimeout(r, 2500))
+  const primarySeconds = duration > 0 ? (duration >= 6 ? 3 : Math.max(0, Math.floor(duration / 2))) : 3
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const seconds = attempt === 0 ? primarySeconds : 0
+    try {
+      onStage?.('saving')
+      const resp = await http.post('/api/frames/save-cover', {
+        material_id: materialId,
+        seconds,
+      })
+      const d = resp?.data
+      if (!d?.landscape_43) return null
+      // 后端按 4 个比例中心裁剪，前端分别填入对应字段（与手动裁剪结果同构）
+      const toCover = c => c ? {
+        id: c.id, name: c.original_filename, url: getFileUrl(c.stored_path),
+        stored_path: c.stored_path, size: c.file_size, type: c.mime_type,
+      } : null
+      return {
+        coverLandscape: toCover(d.landscape_43),
+        coverLandscape169: toCover(d.landscape_169),
+        coverPortrait: toCover(d.portrait_34),
+        coverPortrait916: toCover(d.portrait_916),
+      }
+    } catch (e) {
+      if (attempt === 0) {
+        await new Promise(r => setTimeout(r, 1200))
+        continue
+      }
+      console.warn('[自动封面] 生成失败（可手动设置）:', e)
+      return null
     }
-    if (!frames.length) return null
-    const pick = pickAutoCoverFrame(frames)
-    if (!pick || pick.seconds === undefined || pick.seconds === null) return null
-    onStage?.('saving')
-    const resp = await http.post('/api/frames/save-cover', {
-      material_id: materialId,
-      seconds: pick.seconds,
-    })
-    const d = resp?.data
-    if (!d?.landscape_43) return null
-    // 后端按 4 个比例中心裁剪，前端分别填入对应字段（与手动裁剪结果同构）
-    const toCover = c => c ? {
-      id: c.id, name: c.original_filename, url: getFileUrl(c.stored_path),
-      stored_path: c.stored_path, size: c.file_size, type: c.mime_type,
-    } : null
-    return {
-      coverLandscape: toCover(d.landscape_43),
-      coverLandscape169: toCover(d.landscape_169),
-      coverPortrait: toCover(d.portrait_34),
-      coverPortrait916: toCover(d.portrait_916),
-    }
-  } catch (e) {
-    console.warn('[自动封面] 生成失败（可手动设置）:', e)
-    return null
   }
+  return null
 }
 
-// 队列快照版：为队列中指定下标的视频自动补默认封面（添加视频到队列后调用）
-async function autoCoverForVideo(index, materialData) {
-  const covers = await fetchAutoCovers(materialData?.id)
-  if (!covers) return
-  const snap = videoQueue.value[index]
-  // 队列索引可能已漂移（视频被移除/提交）：校验素材 ID 仍匹配才写入
-  if (!snap || snap.commonConfig?.videoLandscape?.id !== materialData.id) return
-  // 用户已手动设置封面时不覆盖
-  if (snap.commonConfig.coverLandscape || snap.commonConfig.coverPortrait) return
-  Object.assign(snap.commonConfig, covers)
-  if (index === currentVideoIndex.value
+// 队列快照版：按素材 ID 写回队列及当前活跃状态（索引变化也不会写错）
+async function autoCoverForVideo(materialData) {
+  const covers = await fetchAutoCovers(materialData?.id, undefined, materialData?.duration || 0)
+  if (!covers) return false
+  let updated = false
+  for (const snap of videoQueue.value) {
+    const cc = snap?.commonConfig
+    if (!cc) continue
+    const vid = cc.videoLandscape || cc.videoPortrait
+    if (vid?.id !== materialData.id) continue
+    if (cc.coverLandscape || cc.coverPortrait) continue
+    Object.assign(cc, covers)
+    updated = true
+  }
+  const activeVid = commonConfig.videoLandscape || commonConfig.videoPortrait
+  if (activeVid?.id === materialData.id
       && !commonConfig.coverLandscape && !commonConfig.coverPortrait) {
     Object.assign(commonConfig, covers)
+    isCoverCropping.value = false
+    coverCropStage.value = ''
+    updated = true
+  }
+  return updated
+}
+
+async function runAutoCoversBatch(materialList, concurrency = 3) {
+  const items = (materialList || []).filter(m => m?.id)
+  if (items.length === 0) return 0
+  batchAutoCovering.value = true
+  if (!commonConfig.coverLandscape && !commonConfig.coverPortrait) {
+    isCoverCropping.value = true
+    coverCropStage.value = 'saving'
+  }
+  let nextIdx = 0
+  let filled = 0
+  async function worker() {
+    while (nextIdx < items.length) {
+      const cur = items[nextIdx++]
+      const ok = await autoCoverForVideo(cur)
+      if (ok) {
+        filled++
+        hasChanges.value = true
+      }
+    }
+  }
+  try {
+    const workerCount = Math.min(concurrency, items.length)
+    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+    return filled
+  } finally {
+    batchAutoCovering.value = false
+    isCoverCropping.value = false
+    coverCropStage.value = ''
+  }
+}
+
+const missingCoverCount = computed(() => {
+  let count = 0
+  for (let i = 0; i < videoQueue.value.length; i++) {
+    const cc = i === currentVideoIndex.value ? commonConfig : videoQueue.value[i]?.commonConfig
+    if (!cc) continue
+    const hasVideo = !!(cc.videoLandscape || cc.videoPortrait)
+    const hasCover = !!(cc.coverLandscape || cc.coverPortrait)
+    if (hasVideo && !hasCover) count++
+  }
+  return count
+})
+
+async function fillMissingAutoCovers() {
+  if (batchAutoCovering.value) return
+  syncCurrentIntoQueue()
+  const seenIds = new Set()
+  const missing = []
+  for (const snap of videoQueue.value) {
+    const cc = snap?.commonConfig
+    if (!cc) continue
+    const video = cc.videoLandscape || cc.videoPortrait
+    const hasCover = !!(cc.coverLandscape || cc.coverPortrait)
+    if (video?.id && !hasCover && !seenIds.has(video.id)) {
+      seenIds.add(video.id)
+      missing.push(video)
+    }
+  }
+  if (missing.length === 0) return
+  const filled = await runAutoCoversBatch(missing, 3)
+  if (filled > 0) {
+    ElMessage.success(`已自动补齐 ${filled} 个视频的默认封面`)
+  } else {
+    ElMessage.warning('默认封面生成失败，请检查后端是否运行正常')
   }
 }
 
@@ -2783,6 +2856,9 @@ function replaceVideoWithCoverReset(target, assign) {
   target.coverLandscape169 = null
   target.coverPortrait = null
   target.coverPortrait916 = null
+  if (target === commonConfig) {
+    sanitizeOverrideMedia(accountOverrides, platformOverrides, accountChecked, platformChecked)
+  }
 }
 
 // 活状态版：发布页主区域上传/素材库选视频后，自动补默认封面到 currentEditTarget
@@ -2794,7 +2870,7 @@ async function autoCoverForLiveVideo(videoData) {
   try {
     const covers = await fetchAutoCovers(videoData.id, (stage) => {
       coverCropStage.value = stage
-    })
+    }, videoData.duration || 0)
     if (!covers) return
     // 期间用户已手动设置封面，或又换了别的视频 → 不写入
     if (target.coverLandscape || target.coverPortrait) return
@@ -2866,10 +2942,46 @@ function selectAccount(account, group) {
 // ========== Account Dialog ==========
 
 function onAccountConfirm(ids) {
+  syncFormToCurrentTarget()
+  const prevIds = new Set(publishAccountIds)
+  const getAvailableKeys = (idSet) => {
+    const keys = []
+    const seen = new Set()
+    for (const id of idSet) {
+      const acc = accountStore.accounts.find(a => a.id === id)
+      const pk = acc && platformNameToKey[acc.platform]
+      if (pk && !seen.has(pk)) {
+        seen.add(pk)
+        keys.push(pk)
+      }
+    }
+    return keys
+  }
+  const prevPlatformKeys = new Set(getAvailableKeys(prevIds))
+
   publishAccountIds.clear()
   ids.forEach(id => {
     publishAccountIds.add(id)
   })
+
+  const addedPlatformKeys = getAvailableKeys(ids).filter(pk => !prevPlatformKeys.has(pk))
+  const nextSel = resolveActiveSelectionAfterAccountChange({
+    selectedPlatform: selectedPlatform.value,
+    selectedAccountId: selectedAccountId.value,
+    nextIds: ids,
+    addedPlatformKeys,
+    accountGroups: accountGroups.value,
+  })
+  if (nextSel.changed) {
+    selectedPlatform.value = nextSel.selectedPlatform
+    selectedAccountId.value = nextSel.selectedAccountId
+    if (nextSel.selectedPlatform) {
+      expandedGroups.value.clear()
+      expandedGroups.value.add(nextSel.selectedPlatform)
+    }
+    syncFormToMergedSettings()
+  }
+
   hasChanges.value = true
   ElMessage.success(`已选择 ${ids.length} 个账号`)
 }
@@ -3322,11 +3434,6 @@ function collectVideoErrors(state) {
       // 取有效视频:横版优先,无则竖版
       const video = merged.videoLandscape || merged.videoPortrait
 
-      if (!video || !video.duration || video.duration === 0) {
-        // 未上传视频的账号：跳过（必填标题会先拦住）
-        continue
-      }
-
       // 标题长度校验（如小红书 ≤ 20 字）。京东标题有专属校验块，排除避免重复归类。
       if (platformKey !== 'jingmai') {
         const titleResult = validateTitleForPlatform(platformKey, merged.title)
@@ -3335,17 +3442,19 @@ function collectVideoErrors(state) {
         }
       }
 
-      // 简介长度校验（B 站 ≤ 2000 字,emoji 按 3 算）
-      if (platformKey === 'bilibili') {
-        const descResult = validateDescForPlatform('bilibili', merged.description || '')
+      // 简介长度校验（如公众号 ≤ 300 字、B 站 ≤ 2000 字,emoji 按 3 算）
+      if (platformKey) {
+        const descResult = validateDescForPlatform(platformKey, merged.description || '')
         if (!descResult.ok) {
           accountsVideoInvalid.push(`${account.name}(${group.name}): ${descResult.error}`)
         }
       }
 
-      const result = validateVideoForPlatform(platformKey, video.duration, video.size || 0)
-      if (!result.ok) {
-        accountsVideoInvalid.push(`${account.name}(${group.name}): ${result.error}`)
+      if (video && video.duration && video.duration > 0) {
+        const result = validateVideoForPlatform(platformKey, video.duration, video.size || 0)
+        if (!result.ok) {
+          accountsVideoInvalid.push(`${account.name}(${group.name}): ${result.error}`)
+        }
       }
     }
   }
@@ -3596,41 +3705,37 @@ async function confirmBatchPublish(payload) {
 // （旧前端逐账号发布链路已删除：批量发布改走后端持久化任务队列 /api/v2/videos/batch-publish）
 
 function handleOneClickFill(record) {
-  const histConfig = record.account_configs || {}
-  const channels = record.channels || []
-  // 1. 复原账号选择：清空当前选中，按历史 channels 自动勾选对应平台下的所有账号
-  publishAccountIds.clear()
-  let selectedAccounts = 0
-  for (const ch of channels) {
-    const group = accountGroups.value.find(g => g.name === ch.platform)
-    if (!group) continue
-    for (const acc of group.accounts) {
-      if (acc.id != null) {
-        publishAccountIds.add(acc.id)
-        selectedAccounts++
-      }
+  const availableKeys = []
+  const seen = new Set()
+  for (const id of publishAccountIds) {
+    const acc = accountStore.accounts.find(a => a.id === id)
+    const pk = acc && platformNameToKey[acc.platform]
+    if (pk && !seen.has(pk)) {
+      seen.add(pk)
+      availableKeys.push(pk)
     }
   }
-  // 2. 把历史的单份配置应用到所有涉及的平台（覆盖现有平台配置）
-  // 注意：channels[].platform 是中文名（如 "抖音"），platformConfigs 的 key 是英文（如 "douyin"）
-  let filled = 0
-  for (const ch of channels) {
-    const key = platformNameToKey[ch.platform]
-    if (!key) continue
-    platformConfigs[key] = {
-      ...platformConfigs[key],
-      ...histConfig,
-    }
-    filled++
-  }
-  if (filled > 0) {
-    ElMessage.success(`已从历史填充 ${filled} 个平台配置${selectedAccounts > 0 ? `，已选中 ${selectedAccounts} 个账号` : ''}`)
+  const targetKeys = availableKeys.length > 0
+    ? availableKeys
+    : visiblePlatformsForCustomize.value.map(p => p.key)
+
+  const payload = applyOneClickTemplate({
+    record,
+    targetPlatformKeys: targetKeys,
+    platformConfigs,
+    accountOverrides,
+    defaultPlatformConfigs: DEFAULT_PLATFORM_CONFIGS,
+    accounts: accountStore.accounts,
+    getPlatformName: (pk) => getPlatformByKey(pk)?.name,
+  })
+
+  syncFormToMergedSettings()
+  hasChanges.value = true
+
+  if (payload.hasSavedBatchSettings) {
+    ElMessage.success(`已一键填写到 ${targetKeys.length} 个渠道`)
   } else {
-    if (selectedAccounts > 0) {
-      ElMessage.success(`已选中 ${selectedAccounts} 个账号`)
-    } else {
-      ElMessage.warning('历史记录没有可填充的平台配置')
-    }
+    ElMessage.warning(`旧记录未保存原始批量设置，已自动填写到 ${targetKeys.length} 个渠道，请核对标签`)
   }
 }
 
@@ -4089,6 +4194,20 @@ function formatSize(bytes) {
 .cover-section {
   background: rgba($overlay-rgb, 0.01);
   border-color: $border;
+}
+
+.cover-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+
+  .section-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: $text-primary;
+    margin-bottom: 0;
+  }
 }
 
 .cover-grid {

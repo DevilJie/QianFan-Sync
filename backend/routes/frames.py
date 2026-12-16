@@ -11,6 +11,7 @@ from services.ffmpeg_service import (
     get_extraction_status,
     get_frame_list,
     get_frame_image_path,
+    get_video_duration_safe,
 )
 
 frames_bp = Blueprint('frames', __name__)
@@ -180,33 +181,72 @@ def get_frame_image():
     return send_file(image_path, mimetype='image/jpeg')
 
 
+def _get_material_duration(material_id: str) -> float:
+    """从 materials 表读取素材时长（秒），缺失则返回 0.0。"""
+    if not material_id:
+        return 0.0
+    import sqlite3
+    db_path = BASE_DIR / "db" / "database.db"
+    conn = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        row = conn.execute(
+            "SELECT duration FROM materials WHERE id = ?",
+            (material_id,),
+        ).fetchone()
+        return float(row[0] or 0.0) if row else 0.0
+    except Exception:
+        return 0.0
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 @frames_bp.post('/api/frames/save-cover')
 def save_frame_as_cover():
     """把抽帧缓存图按 4 个比例中心裁剪，保存为封面文件（covers/ 目录，不入素材库）。
 
-    Body: {"material_id": "...", "seconds": 10}
+    Body: {"material_id": "...", "seconds": 10 | "auto" | null}
     裁剪规格与前端 CoverEditorDialog 手动裁剪一致（长边 1920，JPEG q=92）：
       landscape_43  → 1920x1440 (coverLandscape)
       landscape_169 → 1920x1080 (coverLandscape169)
       portrait_34   → 1440x1920 (coverPortrait)
       portrait_916  → 1080x1920 (coverPortrait916)
     返回 {landscape_43, landscape_169, portrait_34, portrait_916} 4 个封面对象
-    （与 /covers/upload 同构）。批量发布添加视频时，前端自动用推荐帧裁出全比例封面。
+    （与 /covers/upload 同构）。批量发布添加视频时，前端直接定位单帧裁出全比例封面。
     """
     data = request.get_json(force=True)
     material_id = data.get('material_id', '')
     if not material_id:
         return jsonify({"code": 400, "msg": "material_id is required"}), 400
-    try:
-        seconds = int(data.get('seconds', 0))
-    except (TypeError, ValueError):
-        return jsonify({"code": 400, "msg": "seconds must be integer"}), 400
 
     full_path = _resolve_material_video(material_id)
     if not full_path:
         return jsonify({"code": 404, "msg": "视频素材已失效"}), 404
 
+    raw_seconds = data.get('seconds', None)
+    duration = _get_material_duration(material_id)
+    if duration <= 0:
+        duration = get_video_duration_safe(full_path)
+
+    if raw_seconds in (None, "", "auto"):
+        if duration >= 6:
+            seconds = 3
+        elif duration > 0:
+            seconds = max(0, int(duration // 2))
+        else:
+            seconds = 0
+    else:
+        try:
+            seconds = max(0, int(raw_seconds))
+        except (TypeError, ValueError):
+            return jsonify({"code": 400, "msg": "seconds must be integer"}), 400
+        if duration > 0 and seconds >= duration:
+            seconds = max(0, int(duration) - 1)
+
     image_path = get_frame_image_path(BASE_DIR, full_path, seconds, thumbnail=False)
+    if (not image_path or not os.path.isfile(image_path)) and seconds != 0:
+        image_path = get_frame_image_path(BASE_DIR, full_path, 0, thumbnail=False)
     if not image_path or not os.path.isfile(image_path):
         return jsonify({"code": 404, "msg": "帧不存在，请先抽帧"}), 404
 

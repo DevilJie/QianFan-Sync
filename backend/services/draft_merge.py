@@ -73,6 +73,14 @@ def _first_truthy(*values):
     return values[-1] if values else None
 
 
+def _first_defined(*values, default=None):
+    """返回第一个非 None 值（允许显式清空的 '' / False / [] 覆盖下层，与前端 ?? 语义一致）。"""
+    for v in values:
+        if v is not None:
+            return v
+    return default
+
+
 def _first_list(*values):
     """返回第一个非空 list；都是空则返回最后一个。"""
     for v in values:
@@ -106,14 +114,22 @@ def merge_config(common, platform_default, platform_ov, account_ov):
     video_portrait = _first_truthy(account_ov.get('videoPortrait'), platform_ov.get('videoPortrait'), common.get('videoPortrait'))
 
     # 3 级文本字段
-    title = _first_truthy(account_ov.get('title'), platform_ov.get('title'), platform_default.get('title'), '')
-    description = _first_truthy(account_ov.get('description'), platform_ov.get('description'), platform_default.get('description'), '')
-    tags = _first_list(account_ov.get('tags'), platform_ov.get('tags'), platform_default.get('tags', []))
+    title = _first_defined(account_ov.get('title'), platform_ov.get('title'), platform_default.get('title'), default='')
+    description = _first_defined(account_ov.get('description'), platform_ov.get('description'), platform_default.get('description'), default='')
+    if isinstance(account_ov.get('tags'), list):
+        tags = account_ov['tags']
+    else:
+        tags = _first_list(platform_ov.get('tags'), platform_default.get('tags', []))
 
     # 3 级平台常见字段
     video_format = _first_truthy(account_ov.get('videoFormat'), platform_ov.get('videoFormat'), platform_default.get('videoFormat', ''), '')
     enable_timer = _first_truthy(account_ov.get('enableTimer'), platform_ov.get('enableTimer'), platform_default.get('enableTimer', 0), 0)
-    schedule_time = _first_truthy(account_ov.get('scheduleTime'), platform_ov.get('scheduleTime'), platform_default.get('scheduleTime', ''), '')
+    if 'scheduleTime' in account_ov:
+        schedule_time = account_ov.get('scheduleTime') or ''
+    elif 'scheduleTime' in platform_ov:
+        schedule_time = platform_ov.get('scheduleTime') or ''
+    else:
+        schedule_time = platform_default.get('scheduleTime') or ''
     ai_content = _first_truthy(account_ov.get('aiContent'), platform_ov.get('aiContent'), platform_default.get('aiContent', ''), '')
     is_original = _first_bool(account_ov.get('isOriginal'), platform_ov.get('isOriginal'), platform_default.get('isOriginal', False))
 
