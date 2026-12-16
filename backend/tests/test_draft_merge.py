@@ -512,3 +512,31 @@ def test_build_kwargs_audience_default():
     kw = build_platform_kwargs({}, {}, FakeAccountForBuild())
     assert kw['audience'] == 'not_kids'
     assert kw['altered_content'] is False
+
+
+def test_merge_empty_account_description_overrides_platform_default():
+    """账号级显式清空 description='' 必须覆盖平台默认长简介，不再触发 300 字超限。"""
+    from util.video_limits import validate_desc_for_platform
+
+    pd = {'title': 'T', 'description': 'x' * 400}
+    ao = {'description': ''}
+    m = merge_config({}, pd, {}, ao)
+    assert m['description'] == ''
+    ok, err = validate_desc_for_platform('weixin_gzh', m['description'])
+    assert ok is True
+    assert err == ''
+
+
+def test_merge_empty_account_tags_overrides_platform_default():
+    """账号级显式清空 tags=[] 必须覆盖平台默认标签，而不是回退到 platformDefault。"""
+    pd = {'tags': ['a', 'b']}
+    ao = {'tags': []}
+    m = merge_config({}, pd, {}, ao)
+    assert m['tags'] == []
+
+
+def test_merge_cleared_account_schedule_time_overrides_platform_default():
+    """账号级显式清空 scheduleTime('' 或 None) 必须覆盖平台级定时。"""
+    pd = {'scheduleTime': '2026-12-15 10:00'}
+    assert merge_config({}, pd, {}, {'scheduleTime': ''})['scheduleTime'] == ''
+    assert merge_config({}, pd, {}, {'scheduleTime': None})['scheduleTime'] == ''

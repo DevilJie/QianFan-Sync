@@ -27,6 +27,7 @@ from .._utils import (
     clear_and_type,
     get_account_name_by_cookie_file,
     parse_schedule_time,
+    raise_if_page_closed,
     save_login_result,
     scrape_bilibili_profile,
 )
@@ -659,7 +660,29 @@ class BilibiliPlatform(BasePlatform):
             try:
                 page = await context.new_page()
                 logger.info(f"[上传视频] 开始上传视频: {title}")
-                await page.goto(BILIBILI_UPLOAD_URL)
+                transient_markers = (
+                    "ERR_CERT_DATABASE_CHANGED",
+                    "ERR_NETWORK_CHANGED",
+                    "ERR_CONNECTION_RESET",
+                )
+                for nav_attempt in range(1, 4):
+                    try:
+                        await page.goto(
+                            BILIBILI_UPLOAD_URL,
+                            wait_until="domcontentloaded",
+                            timeout=60000,
+                        )
+                        break
+                    except Exception as exc:
+                        if nav_attempt < 3 and any(m in str(exc) for m in transient_markers):
+                            logger.warning(
+                                "[上传视频] 打开上传页遇到网络/证书切换 (%s)，第 %d/2 次等待 2s 重试",
+                                str(exc).splitlines()[0],
+                                nav_attempt,
+                            )
+                            await asyncio.sleep(2)
+                            continue
+                        raise
                 await page.wait_for_url(
                     "**/platform/upload/**", timeout=30000
                 )
@@ -956,26 +979,69 @@ class BilibiliPlatform(BasePlatform):
 
     @staticmethod
     async def _upload_video_file(page, file_path: str):
-        """Select the video file via iframe or direct file input."""
+        """Select the video file via iframe, video file input, or upload button file chooser."""
         logger.info("[上传视频] 正在上传视频文件...")
 
-        file_input = None
         try:
             upload_frame = page.frame_locator('iframe[name="videoUpload"]')
-            input_in_frame = upload_frame.locator('input[type="file"]')
-            await input_in_frame.wait_for(state="attached", timeout=5000)
-            file_input = input_in_frame
+            input_in_frame = upload_frame.locator(
+                'input[type="file"][accept*=".mp4"], input[type="file"][accept*="video"], input[type="file"]:not([accept*="image"])'
+            ).first
+            await input_in_frame.wait_for(state="attached", timeout=3000)
+            await input_in_frame.set_input_files(file_path)
+            logger.info("[上传视频] 已通过 iframe 选择视频文件, 等待上传完成")
+            return
         except Exception:
             logger.info("[上传视频] upload iframe not found, trying main page")
 
-        if file_input is None:
-            file_input = page.locator(
-                'input[type="file"][accept*="video"], input[type="file"]'
-            ).first
-            await file_input.wait_for(state="attached", timeout=10000)
+        dropzone_hint = page.get_by_text("点击上传或将视频拖拽到此区域", exact=False)
+        video_selector = 'input[type="file"][accept*=".mp4"], input[type="file"][accept*="video"]'
+        upload_started = False
 
-        await file_input.set_input_files(file_path)
-        logger.info("[上传视频] 视频文件已选择, 等待上传完成")
+        try:
+            file_input = page.locator(video_selector).first
+            await file_input.wait_for(state="attached", timeout=25000)
+            await file_input.set_input_files(file_path)
+            for _ in range(16):
+                raise_if_page_closed(page)
+                dropzone_visible = False
+                try:
+                    if await dropzone_hint.count() > 0:
+                        dropzone_visible = await dropzone_hint.first.is_visible()
+                except Exception:
+                    dropzone_visible = False
+                if (
+                    not dropzone_visible
+                    or await page.locator('input[placeholder*="标题"]').count() > 0
+                    or await page.get_by_text("上传完成", exact=True).count() > 0
+                ):
+                    upload_started = True
+                    break
+                await asyncio.sleep(0.5)
+        except Exception as exc:
+            logger.info("[上传视频] 主页视频 input 选择未确认 (%s), 尝试点击「上传视频」按钮", exc)
+
+        if upload_started:
+            logger.info("[上传视频] 视频文件已选择并开始上传, 等待上传完成")
+            return
+
+        logger.warning("[上传视频] 上传区域仍停留初始页, 尝试通过「上传视频」按钮选择文件...")
+        try:
+            upload_btn = page.get_by_text("上传视频", exact=True).first
+            await upload_btn.wait_for(state="visible", timeout=8000)
+            async with page.expect_file_chooser(timeout=10000) as fc_info:
+                await upload_btn.click()
+            file_chooser = await fc_info.value
+            await file_chooser.set_files(file_path)
+            logger.info("[上传视频] 已通过「上传视频」file chooser 选择视频文件, 等待上传完成")
+            return
+        except Exception as exc:
+            logger.warning("[上传视频] 「上传视频」按钮选择失败 (%s), 回退通用非图片 file input", exc)
+
+        fallback_input = page.locator('input[type="file"]:not([accept*="image"])').first
+        await fallback_input.wait_for(state="attached", timeout=10000)
+        await fallback_input.set_input_files(file_path)
+        logger.info("[上传视频] 视频文件已选择(兜底 input), 等待上传完成")
 
     @staticmethod
     async def _wait_upload_complete(page):
@@ -988,6 +1054,7 @@ class BilibiliPlatform(BasePlatform):
         logger.info("[上传视频] 等待视频上传完成(最多 4 小时)...")
         done_text = page.get_by_text("上传完成", exact=True)
         for i in range(_UPLOAD_WAIT_POLLS):
+            raise_if_page_closed(page)
             try:
                 if await done_text.count() > 0:
                     await asyncio.sleep(2)  # 等稳定
@@ -1005,9 +1072,10 @@ class BilibiliPlatform(BasePlatform):
                     logger.info(
                         "[上传视频] 仍在上传中... (%.0f 秒)", i * 0.5
                     )
-            except RuntimeError:
+            except (RuntimeError, asyncio.CancelledError):
                 raise
             except Exception as exc:
+                raise_if_page_closed(page)
                 if i % 60 == 0 and i > 0:
                     logger.info("[上传视频] 上传状态检查: %s", exc)
             await asyncio.sleep(0.5)

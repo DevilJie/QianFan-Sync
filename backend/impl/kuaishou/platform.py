@@ -8,6 +8,7 @@ Uses ``BasePlatform`` browser entry points and shared utilities from
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from datetime import datetime
@@ -105,6 +106,40 @@ class KuaishouPlatform(BasePlatform):
     supports_cookie_import = True
     platform_cookie_domain = ".kuaishou.com"
 
+    @staticmethod
+    async def _goto_with_retry(
+        page,
+        url: str,
+        *,
+        wait_until: str = "domcontentloaded",
+        timeout: int = 30000,
+        retries: int = 3,
+    ):
+        """导航并在超时/网络切换瞬态错误时自动重试，默认等 domcontentloaded 避免慢资源拖死 load。"""
+        transient_markers = (
+            "Timeout",
+            "ERR_CERT_DATABASE_CHANGED",
+            "ERR_NETWORK_CHANGED",
+            "ERR_CONNECTION_RESET",
+            "ERR_ABORTED",
+        )
+        for attempt in range(1, retries + 1):
+            try:
+                return await page.goto(url, wait_until=wait_until, timeout=timeout)
+            except Exception as exc:
+                msg = str(exc)
+                if attempt < retries and any(m in msg for m in transient_markers):
+                    logger.warning(
+                        "[kuaishou 导航重试] 打开 %s 遇到瞬态异常 (%s)，第 %d/%d 次等待 2s 重试",
+                        url,
+                        msg.splitlines()[0],
+                        attempt,
+                        retries - 1,
+                    )
+                    await asyncio.sleep(2)
+                    continue
+                raise
+
     def _parse_cookie_to_storage_state(self, cookie_str):
         cookies = []
         expires = time.time() + BasePlatform._IMPORT_COOKIE_EXPIRES_SECONDS
@@ -132,19 +167,32 @@ class KuaishouPlatform(BasePlatform):
         :func:`save_login_result`.
         """
         browser = await self.create_browser(login_mode=True)
+        context = None
         success = False
         try:
             context = await self.create_context(browser)
             page = await context.new_page()
 
-            await page.goto(_KS_LOGIN_URL)
-            await page.wait_for_load_state("domcontentloaded")
+            await self._goto_with_retry(
+                page,
+                _KS_LOGIN_URL,
+                wait_until="domcontentloaded",
+                timeout=30000,
+                retries=3,
+            )
 
-            # Click "立即登录"
+            # Wait for either "立即登录" button or QR code view
             login_btn = page.locator('button:has-text("立即登录"), a:has-text("立即登录")').first
-            await login_btn.wait_for(state="visible", timeout=15000)
-            await login_btn.click()
-            await asyncio.sleep(2)
+            qrcode_img = page.locator('img[name="qrcode"], div.qr-login img[alt="qrcode"]').first
+            ready_locator = page.locator(
+                'img[name="qrcode"], div.qr-login img[alt="qrcode"], button:has-text("立即登录"), a:has-text("立即登录")'
+            ).first
+            await ready_locator.wait_for(state="visible", timeout=30000)
+
+            if not (await qrcode_img.count() and await qrcode_img.is_visible()):
+                if await login_btn.count() and await login_btn.is_visible():
+                    await login_btn.click()
+                    await asyncio.sleep(2)
 
             # Click "扫码登录" if not already on QR view
             qr_login_tab = page.locator('text="扫码登录"').first
@@ -156,7 +204,6 @@ class KuaishouPlatform(BasePlatform):
                 pass
 
             # Extract QR code image
-            qrcode_img = page.locator('img[name="qrcode"], div.qr-login img[alt="qrcode"]').first
             await qrcode_img.wait_for(state="visible", timeout=30000)
             qrcode_src = await qrcode_img.get_attribute("src")
             logger.info(f"[kuaishou] QR code ready, waiting for scan...")
@@ -184,8 +231,16 @@ class KuaishouPlatform(BasePlatform):
 
             # Navigate to upload page to ensure profile data is loaded
             if not page.url.startswith(_KS_UPLOAD_URL):
-                await page.goto(_KS_UPLOAD_URL)
-                await page.wait_for_load_state("domcontentloaded")
+                try:
+                    await self._goto_with_retry(
+                        page,
+                        _KS_UPLOAD_URL,
+                        wait_until="domcontentloaded",
+                        timeout=30000,
+                        retries=2,
+                    )
+                except Exception as nav_exc:
+                    logger.warning("[kuaishou] 登录后跳转上传页异常(继续保存已登录 Cookie): %s", nav_exc)
 
             await save_login_result(
                 context, page,
@@ -201,17 +256,17 @@ class KuaishouPlatform(BasePlatform):
             success = True
         except Exception as exc:
             logger.info(f"[kuaishou] login error: {exc}")
-            status_queue.put('{"status": "0", "error": "' + str(exc) + '"}')
+            status_queue.put(json.dumps({"status": "0", "error": str(exc)}, ensure_ascii=False))
         finally:
-            try:
-                # 释放 context 资源
-                await context.close()
-            except Exception:
-                pass
-            # 成功才关浏览器（失败/异常时留着让用户看现场）
+            # 成功才关浏览器（失败/异常时留着让用户看现场或手动操作）
             if success:
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
                 try:
-                    await browser.close()
+                    await self.close_browser(browser, is_close_by_code=True)
                 except Exception:
                     pass
 
@@ -230,7 +285,9 @@ class KuaishouPlatform(BasePlatform):
         try:
             context = await self.create_context(browser, storage_state=cookie_path)
             page = await context.new_page()
-            await page.goto(_KS_UPLOAD_URL, timeout=15000)
+            await self._goto_with_retry(
+                page, _KS_UPLOAD_URL, wait_until="domcontentloaded", timeout=20000, retries=2
+            )
 
             try:
                 await page.wait_for_selector(
