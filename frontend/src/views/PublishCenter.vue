@@ -1384,6 +1384,7 @@ function mergeConfig(common, platformDefault, platformOv, accountOv) {
     xhsShootLocationData: accountOv?.xhsShootLocationData ?? platformOv?.xhsShootLocationData ?? platformDefault?.xhsShootLocationData ?? null,
     xhsShootDate: accountOv?.xhsShootDate ?? platformOv?.xhsShootDate ?? platformDefault?.xhsShootDate ?? '',
     xhsRepostSource: accountOv?.xhsRepostSource ?? platformOv?.xhsRepostSource ?? platformDefault?.xhsRepostSource ?? '',
+    xhsAutoChapter: accountOv?.xhsAutoChapter ?? platformOv?.xhsAutoChapter ?? platformDefault?.xhsAutoChapter ?? false,
     // 微博
     videoType: accountOv?.videoType ?? platformOv?.videoType ?? platformDefault?.videoType ?? '',
     weiboCategory: accountOv?.weiboCategory ?? platformOv?.weiboCategory ?? platformDefault?.weiboCategory ?? [],
@@ -1527,7 +1528,7 @@ const landscapeCoverFrames = computed(() =>
 // 切换视频时按默认值 + 快照重建（applyVideoSnapshot）。
 const DEFAULT_PLATFORM_CONFIGS = {
   douyin: { title: '', description: '', tags: [], aiContent: '', isOriginal: false, scheduleTime: '', activityId: [], hotspotId: '', hotspotData: null, selectedTag: null, tagType: '', tagValue: '', mixId: '', mixData: null },
-  xiaohongshu: { title: '', description: '', aiContent: '', isOriginal: false, scheduleTime: '', tags: [], collectionId: '', collectionName: '', collectionData: null },
+  xiaohongshu: { title: '', description: '', aiContent: '', isOriginal: false, xhsAutoChapter: false, scheduleTime: '', tags: [], collectionId: '', collectionName: '', collectionData: null },
   kuaishou: { title: '', description: '', aiContent: '', isOriginal: false, scheduleTime: '', tags: [], ksAuthorService: '', ksMiniAppLink: '', ksLocationName: '', ksLocationData: null, ksVisibility: '所有人可见', ksAllowSameFrame: true, ksAllowDownload: true, ksNearbyShow: true },
   bilibili: { title: '', description: '', zone: '', tags: [], creationDeclaration: '', biliRepostSource: '', biliKeepSystemTags: true, isOriginal: false, scheduleTime: '', biliCollectionName: '', biliCollectionData: null, biliTopicName: '', biliTopicData: null, biliVisibility: 'public', biliCloseDanmaku: false, biliCloseComment: false, biliFeaturedComment: false, biliFansDynamic: '' },
   channels: { title: '', description: '', isOriginal: false, scheduleTime: '', tags: [], channelsCollectionName: '', channelsCollectionData: null, channelsLocationName: '', channelsLocationData: null, channelsActivityName: '', channelsActivityData: null, channelsMarkTag: '无需标注', channelsShootDate: '', channelsShootRegion: [], channelsRepostSource: '', channelsDrama: [], channelsLinkType: '', channelsLinkArticleUrl: '', channelsRedEnvelopeUrl: '' },

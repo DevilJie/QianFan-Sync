@@ -1,7 +1,10 @@
 """Xiaohongshu platform implementation — CloakBrowser."""
 
 import asyncio
+import json
 import os
+import platform as sys_platform
+import random
 import re
 import threading
 import time
@@ -10,7 +13,12 @@ from queue import Queue
 
 from conf import BASE_DIR
 
-from .._browser import close_browser, create_browser_sync, create_context_sync
+from .._browser import (
+    close_browser,
+    create_browser_sync,
+    create_context_sync,
+    create_persistent_context,
+)
 from .._utils import (
     clear_and_type,
     get_account_name_by_cookie_file,
@@ -420,6 +428,7 @@ class XiaohongshuPlatform(BasePlatform):
         xhs_shoot_location = kwargs.get("xhs_shoot_location", "")
         xhs_shoot_date = kwargs.get("xhs_shoot_date", "")
         xhs_repost_source = kwargs.get("xhs_repost_source", "")
+        xhs_auto_chapter = bool(kwargs.get("xhs_auto_chapter", False))
 
         # ===== 前置校验:话题总数 ≤ 10(描述里的 #xxx + 标签) =====
         # 小红书单条笔记最多 10 个话题,超出发布页会拒绝。
@@ -522,6 +531,7 @@ class XiaohongshuPlatform(BasePlatform):
                                 xhs_shoot_location=xhs_shoot_location,
                                 xhs_shoot_date=xhs_shoot_date,
                                 xhs_repost_source=xhs_repost_source,
+                                xhs_auto_chapter=xhs_auto_chapter,
                             )
                         )
                     except Exception as exc:
@@ -792,6 +802,50 @@ class XiaohongshuPlatform(BasePlatform):
 # Internal publish helper
 # ======================================================================
 
+# ======================================================================
+# Anti-detection & persistent session helpers
+# ======================================================================
+
+
+async def _human_sleep(low: float, high: float) -> None:
+    """随机人工操作停顿（秒），避免固定节拍被风控识别。"""
+    await asyncio.sleep(random.uniform(low, high))
+
+
+async def _human_type(page, text: str, min_delay: int = 28, max_delay: int = 85) -> None:
+    """逐字拟人输入（带字符级随机间隔与标点/空格自然停顿）。"""
+    for ch in text:
+        await page.keyboard.type(ch)
+        wait_s = random.uniform(min_delay / 1000.0, max_delay / 1000.0)
+        if ch in (" ", "\n", "，", "。", ",", "."):
+            wait_s += random.uniform(0.03, 0.10)
+        await asyncio.sleep(wait_s)
+
+
+async def _open_xhs_session(account_file: str, create_browser_fn, create_context_fn):
+    """按小红书账号打开独立持久化浏览器配置目录（保留缓存/指纹一致性），失败时自动回退普通上下文。"""
+    profile_dir = BASE_DIR / "browser_profiles" / "xiaohongshu" / Path(account_file).stem
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        context = await create_persistent_context(
+            str(profile_dir), headless=False
+        )
+        try:
+            if os.path.exists(account_file):
+                storage = json.loads(Path(account_file).read_text(encoding="utf-8"))
+                cookies = storage.get("cookies") or []
+                if cookies:
+                    await context.add_cookies(cookies)
+        except Exception as cookie_exc:
+            logger.warning("[xhs] 注入 Cookie 到持久化配置失败(继续使用本地会话): %s", cookie_exc)
+        return None, context, True
+    except Exception as exc:
+        logger.warning("[xhs] 持久化浏览器打开失败(可能同账号窗口正在占用)，回退普通上下文: %s", exc)
+        browser = await create_browser_fn(headless=False)
+        context = await create_context_fn(browser, storage_state=account_file)
+        return browser, context, False
+
+
 async def _publish_single_video(
     title: str,
     file_path: str,
@@ -810,20 +864,20 @@ async def _publish_single_video(
     xhs_shoot_location: str = "",
     xhs_shoot_date: str = "",
     xhs_repost_source: str = "",
+    xhs_auto_chapter: bool = False,
 ):
     """Upload and publish one video to Xiaohongshu using CloakBrowser.
 
-    浏览器创建统一走 ``create_browser_fn`` / ``create_context_fn``，由调用方
-    (XiaohongshuPlatform.publish_video) 传入 ``self.create_browser``，确保
-    与其他平台一致地经过 BasePlatform 统一入口。
+    优先使用按账号隔离的持久化浏览器配置目录，兼顾本地缓存与指纹连续性。
     """
 
-    browser = await create_browser_fn(headless=False)
+    browser, context, is_persistent = await _open_xhs_session(
+        account_file, create_browser_fn, create_context_fn
+    )
     try:
-        context = await create_context_fn(browser, storage_state=account_file)
         await context.grant_permissions(["geolocation"])
+        page = context.pages[0] if (is_persistent and context.pages) else await context.new_page()
         try:
-            page = await context.new_page()
             publish_ok = await _upload_video_content(
                 page=page,
                 title=title,
@@ -840,6 +894,7 @@ async def _publish_single_video(
                 xhs_shoot_location=xhs_shoot_location,
                 xhs_shoot_date=xhs_shoot_date,
                 xhs_repost_source=xhs_repost_source,
+                xhs_auto_chapter=xhs_auto_chapter,
             )
             if not publish_ok:
                 raise RuntimeError(
@@ -848,19 +903,23 @@ async def _publish_single_video(
             await context.storage_state(path=account_file)
             logger.info("[发布] Cookie状态已更新")
         finally:
-            # dry_run 模式下不自动关闭浏览器,等用户手动关闭(便于检查页面填写内容)。
-            # 轮询 browser 连接状态,用户关掉浏览器窗口后才退出。
             if _PUBLISH_DRY_RUN:
                 logger.info("[发布调试] DRY_RUN: 浏览器保持打开,等待你手动关闭窗口后再结束...")
                 try:
-                    while browser.is_connected():
+                    while (not is_persistent and browser and browser.is_connected()) or (
+                        is_persistent and not page.is_closed()
+                    ):
                         await asyncio.sleep(1)
                     logger.info("[发布调试] 检测到浏览器已关闭,流程结束")
                 except Exception:
                     pass
-            await context.close()
+            try:
+                await context.close()
+            except Exception:
+                pass
     finally:
-        await close_browser(browser, is_close_by_code=True)
+        if browser is not None:
+            await close_browser(browser, is_close_by_code=True)
 
 
 async def _publish_single_image(
@@ -888,12 +947,13 @@ async def _publish_single_image(
     log_dir = Path(BASE_DIR / "logs")
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    browser = await create_browser_fn(headless=False)
+    browser, context, is_persistent = await _open_xhs_session(
+        account_file, create_browser_fn, create_context_fn
+    )
     try:
-        context = await create_context_fn(browser, storage_state=account_file)
         await context.grant_permissions(["geolocation"])
+        page = context.pages[0] if (is_persistent and context.pages) else await context.new_page()
         try:
-            page = await context.new_page()
 
             # Navigate to image publish page
             logger.info("[上传图集] 正在打开图集发布页面...")
@@ -902,7 +962,7 @@ async def _publish_single_image(
             # 后续 wait_for_selector 上传区域才是真正的就绪信号(与视频发布侧一致)。
             await page.goto(_XHS_PUBLISH_IMAGE_URL)
             await page.wait_for_url(_XHS_PUBLISH_IMAGE_URL)
-            await asyncio.sleep(3)  # 等待页面完全加载
+            await _human_sleep(2.5, 4.0)  # 等待页面完全加载
             logger.info("[上传图集] 图集发布页面已打开")
 
             # 等待上传区域出现
@@ -920,7 +980,7 @@ async def _publish_single_image(
                 return False
 
             # Wait for page readiness
-            await asyncio.sleep(2)
+            await _human_sleep(1.6, 2.8)
 
             # 表单截图钩子: 图片上传完成、表单渲染就绪(供 E2E 报告佐证)
             try:
@@ -935,12 +995,15 @@ async def _publish_single_image(
             logger.info("[填写标题] 开始填写标题、简介与标签...")
             await _fill_title(page, title)
             await pause_after_input()
+            await _human_sleep(0.3, 1.0)
             await _fill_desc(page, desc)
             await pause_after_input()
+            await _human_sleep(0.3, 1.0)
 
             await page.keyboard.press("Space")
             await _fill_tags(page, tags)
             await pause_after_input()
+            await _human_sleep(0.3, 1.0)
 
             # Set original declaration (原创声明)
             if is_original:
@@ -1011,12 +1074,16 @@ async def _publish_single_image(
             logger.error("[发布图集] 图集发布出错: %s", e)
             return False
         finally:
-            await context.close()
+            try:
+                await context.close()
+            except Exception:
+                pass
     except Exception as e:
         logger.error("[发布图集] 图集发布浏览器错误: %s", e)
         return False
     finally:
-        await close_browser(browser, is_close_by_code=True)
+        if browser is not None:
+            await close_browser(browser, is_close_by_code=True)
 
 
 # ======================================================================
@@ -1076,6 +1143,7 @@ async def _upload_video_content(
     xhs_shoot_location: str = "",
     xhs_shoot_date: str = "",
     xhs_repost_source: str = "",
+    xhs_auto_chapter: bool = False,
 ):
     """All browser interaction for a single XHS video upload."""
 
@@ -1093,55 +1161,35 @@ async def _upload_video_content(
         "div[class^='upload-content'] input[class='upload-input']"
     ).set_input_files(file_path)
 
-    # Poll for upload completion:
-    #   - "上传中" 字样: div.uploading 在主 DOM 树，page.locator 可直接匹配
-    #   - 发布按钮 disabled: <button class="ce-btn bg-red"> 在 closed shadow DOM，
-    #     必须用 CDP DOM.getFlattenedDocument { pierce: true } 穿透读取
-    #     （与 _click_publish_button 同样的方法）
-    cdp = await page.context.new_cdp_session(page)
-    await cdp.send("DOM.enable")
-    try:
-        while True:
-            raise_if_page_closed(page)
-            try:
-                uploading_count = await page.locator(
-                    'div.uploading:has-text("上传中")'
-                ).count()
+    # 通过普通 DOM 状态与宿主元素属性轮询上传完成（不再建立 CDP 会话全树穿透扫描）
+    title_input = page.locator('input[placeholder*="填写标题"]').first
+    publish_host = page.locator("xhs-publish-btn").first
+    while True:
+        raise_if_page_closed(page)
+        try:
+            uploading_count = await page.locator(
+                'div.uploading:has-text("上传中")'
+            ).count()
+            host_ready = False
+            if await publish_host.count() > 0:
+                submit_disabled = await publish_host.get_attribute("submit-disabled")
+                host_ready = (submit_disabled == "false")
+            form_visible = (await title_input.count() > 0) and (await title_input.is_visible())
 
-                flattened = await cdp.send("DOM.getFlattenedDocument", {
-                    "depth": -1,
-                    "pierce": True,
-                })
-                publish_disabled = True
-                for node in flattened.get("nodes", []):
-                    if node.get("localName") != "button":
-                        continue
-                    attrs = node.get("attributes") or []
-                    attr_dict = {}
-                    for i in range(0, len(attrs), 2):
-                        attr_dict[attrs[i]] = attrs[i + 1]
-                    cls = attr_dict.get("class") or ""
-                    if "ce-btn" in cls and "bg-red" in cls:
-                        publish_disabled = "disabled" in attr_dict
-                        break
-
-                if uploading_count == 0 and not publish_disabled:
-                    logger.info(
-                        "[上传视频] 视频上传成功 "
-                        "(上传完成, 发布按钮已可用)"
-                    )
-                    break
-
+            if uploading_count == 0 and (host_ready or form_visible):
                 logger.info(
-                    "[上传视频] 仍在上传中 "
-                    "(uploading_nodes=%s, publish_disabled=%s), 等待...",
-                    uploading_count, publish_disabled,
+                    "[上传视频] 视频上传成功 (host_ready=%s, form_visible=%s)",
+                    host_ready, form_visible,
                 )
-            except Exception as e:
-                logger.info("[上传视频] 上传状态检查: %s", e)
-            await asyncio.sleep(2)
-    finally:
-        await cdp.detach()
+                break
+
+            logger.info(
+                "[上传视频] 仍在上传中 (uploading_nodes=%s, host_ready=%s), 等待...",
+                uploading_count, host_ready,
+            )
+        except Exception as e:
+            logger.info("[上传视频] 上传状态检查: %s", e)
+        await _human_sleep(1.8, 3.0)
 
     # 表单截图钩子: 表单渲染就绪(上传完成、发布按钮可用,供 E2E 报告佐证)
     try:
@@ -1156,10 +1204,13 @@ async def _upload_video_content(
     logger.info("[填写标题] 开始填写标题、简介与标签...")
     await _fill_title(page, title)
     await pause_after_input()
+    await _human_sleep(0.3, 1.2)
     await _fill_desc(page, desc)
     await pause_after_input()
+    await _human_sleep(0.3, 1.2)
     await _fill_tags(page, tags)
     await pause_after_input()
+    await _human_sleep(0.3, 1.2)
     logger.info("[填写标题] 标题: %s", title)
 
     # --- Set cover / thumbnail ---
@@ -1167,6 +1218,11 @@ async def _upload_video_content(
     await _dismiss_pk_cover_guide(page)
     logger.info("[设置封面] 开始设置视频封面...")
     await _set_thumbnail(page, thumbnail_path)
+
+    # --- Auto chapters (智能生成章节) ---
+    if xhs_auto_chapter:
+        logger.info("[视频章节] 开始自动智能生成章节...")
+        await _set_auto_chapters(page)
 
     # --- Set collection (合集) ---
     if collection_id or collection_name:
@@ -1284,86 +1340,76 @@ async def _upload_video_content(
 # ======================================================================
 
 async def _click_publish_button(page, btn_text: str) -> None:
-    """Click the publish button. Playwright locators pierce shadow DOM by default."""
+    """Click the publish button using standard Playwright locators (zero CDP tree pierce)."""
     if manual_review_enabled():
         # 人工验收：保留表单，等待用户亲自点击平台发布按钮
         await wait_for_manual_publish(page, 'xiaohongshu')
         return
 
-    # 自动提交（默认）：CDP 穿透 closed shadow DOM 点击发布按钮
+    # 自动提交：优先用普通可见按钮定位点击；若按钮包裹在 xhs-publish-btn 宿主内则按宿主中心坐标点击
     await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-    await asyncio.sleep(1)
+    await _human_sleep(0.8, 1.5)
 
-    # xhs-publish-btn uses CLOSED shadow DOM.  CDP's getFlattenedDocument
-    # with pierce=True returns ALL nodes including those inside closed
-    # shadow trees — unlike DOM.querySelector which cannot search inside
-    # closed shadow DOM.
-    cdp = await page.context.new_cdp_session(page)
-    try:
-        await cdp.send("DOM.enable")
-        flattened = await cdp.send("DOM.getFlattenedDocument", {
-            "depth": -1,
-            "pierce": True,
-        })
-        btn_node_id = 0
-        for node in flattened.get("nodes", []):
-            if node.get("localName") != "button":
-                continue
-            attrs = node.get("attributes") or []
-            # attrs is [key, val, key, val, ...]
-            for i in range(0, len(attrs), 2):
-                if attrs[i] == "class" and "bg-red" in (attrs[i + 1] or ""):
-                    btn_node_id = node["nodeId"]
-                    break
-            if btn_node_id:
-                break
+    for sel in (
+        f'button.custom-button.bg-red:has-text("{btn_text}")',
+        f'button.bg-red:has-text("{btn_text}")',
+        f'xhs-publish-btn button:has-text("{btn_text}")',
+    ):
+        loc = page.locator(sel).first
+        try:
+            if await loc.count() > 0 and await loc.is_visible():
+                await loc.scroll_into_view_if_needed()
+                await loc.click(timeout=5000)
+                logger.info("[发布] 已点击发布按钮 (%s)", sel)
+                return
+        except Exception:
+            continue
 
-        if not btn_node_id:
-            logger.error("[发布] CDP: 在扁平化DOM中未找到发布按钮")
+    host = page.locator("xhs-publish-btn").first
+    if await host.count() > 0:
+        await host.scroll_into_view_if_needed()
+        box = await host.bounding_box()
+        if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+            x = box["x"] + box["width"] / 2
+            y = box["y"] + box["height"] / 2
+            await page.mouse.click(x, y)
+            logger.info("[发布] 已点击 xhs-publish-btn 宿主区域 (%.0f, %.0f)", x, y)
             return
 
-        await cdp.send("DOM.scrollIntoViewIfNeeded", {"nodeId": btn_node_id})
-        box_model = await cdp.send("DOM.getBoxModel", {"nodeId": btn_node_id})
-        if not box_model or "model" not in box_model:
-            logger.error("[发布] CDP: 无法获取发布按钮的盒子模型")
-            return
-        quad = box_model["model"]["content"]
-        # content quad: [x1,y1, x2,y2, x3,y3, x4,y4]
-        x = (quad[0] + quad[4]) / 2
-        y = (quad[1] + quad[5]) / 2
-        logger.info("[发布] CDP: 在 (%.0f, %.0f) 处点击发布按钮", x, y)
-        await page.mouse.click(x, y)
-        logger.info("[发布] 已通过CDP扁平化DOM点击发布按钮")
-    finally:
-        await cdp.detach()
+    logger.error("[发布] 未找到可点击的发布按钮")
 
 
 async def _fill_title(page, title: str) -> None:
-    """Fill the title input (max 20 characters)."""
-    container = page.locator('input[placeholder*="填写标题"]')
-    await container.fill(title[:20])
+    """Fill the title input (max 20 characters) with randomized keystroke pacing."""
+    container = page.locator('input[placeholder*="填写标题"]').first
+    await container.click()
+    select_all = "Meta+A" if sys_platform.system() == "Darwin" else "Control+A"
+    await page.keyboard.press(select_all)
+    await page.keyboard.press("Backspace")
+    await _human_sleep(0.15, 0.35)
+    await _human_type(page, title[:20], min_delay=35, max_delay=95)
 
 
 async def _fill_desc(page, desc: str) -> None:
     """Fill the description field."""
     if not desc:
         return
-    # 预处理:描述里自带的 #xxx,若 # 前面不是行首/空白(如「文案#话题」),
-    # 小红书识别不出独立话题。给每个 #xxx 前补一个空格,确保都能被识别成话题。
-    # 与 _HASHTAG_PATTERN 同语义(行首或空白后的 # 才算话题开头)。
     normalized = _normalize_desc_hashtags(desc)
     if normalized != desc:
         logger.info("[填写描述] 描述含 #xxx,已规范化补空格: %r -> %r", desc, normalized)
-    desc_el = page.locator('p[data-placeholder*="输入正文描述"]')
+    desc_el = page.locator('p[data-placeholder*="输入正文描述"]').first
     await desc_el.click()
-    # 清空后输入(跨平台:Mac 用 Cmd+A,其他用 Ctrl+A)
-    await clear_and_type(page, normalized, delay=30)
+    select_all = "Meta+A" if sys_platform.system() == "Darwin" else "Control+A"
+    await page.keyboard.press(select_all)
+    await page.keyboard.press("Backspace")
+    await _human_sleep(0.15, 0.35)
+    await _human_type(page, normalized, min_delay=28, max_delay=80)
     # 等待描述内容被输入框完全消化(contenteditable 异步更新,立即按空格可能丢失)
-    await asyncio.sleep(1)
+    await _human_sleep(0.6, 1.3)
     # 描述输入完后触发一个空格(而非回车),让描述与后续 # 标签之间有分隔,
     # 避免标签粘连到描述末尾被识别失败。
     await page.keyboard.press("Space")
-    await asyncio.sleep(0.5)
+    await _human_sleep(0.3, 0.7)
 
 
 def _normalize_desc_hashtags(text: str) -> str:
@@ -1413,8 +1459,8 @@ async def _fill_tags(page, tags: list) -> None:
         'div#creator-editor-topic-container div.item'
     ).first
     for tag in tags:
-        # 输入 # 标签
-        await page.keyboard.type("#" + tag, delay=30)
+        # 逐字拟人输入 # 标签
+        await _human_type(page, "#" + tag, min_delay=30, max_delay=85)
         # 一直等到话题联想下拉数据出来再按 Space,网络慢时旧 sleep(0.5) 不够
         try:
             await tag_dropdown_item.wait_for(state="visible", timeout=8000)
@@ -1423,7 +1469,7 @@ async def _fill_tags(page, tags: list) -> None:
         # 按空格触发标签识别(选中默认项 #xxx,下拉会立即销毁)
         await page.keyboard.press("Space")
         # 给 React 一点时间消化 Space,把 #xxx 渲染成话题芯片,避免下一标签粘连
-        await asyncio.sleep(0.3)
+        await _human_sleep(0.3, 0.7)
 
 
 async def _dismiss_pk_cover_guide(page) -> None:
@@ -1510,7 +1556,8 @@ async def _set_thumbnail(page, thumbnail_path: str) -> None:
             try:
                 if await loc.count() == 0:
                     continue
-                await loc.click(force=True, timeout=5_000)
+                await loc.wait_for(state="visible", timeout=5_000)
+                await loc.click(timeout=5_000)
                 logger.info("[封面] 已点击「编辑封面」入口 (%s)", sel)
                 clicked = True
                 break
@@ -1541,8 +1588,10 @@ async def _set_thumbnail(page, thumbnail_path: str) -> None:
                 logger.info("[封面] 第1次未找到封面弹窗, 重试...")
                 try:
                     await cover_loc.hover()
-                    await page.wait_for_timeout(500)
-                    await page.locator(".cover-edit-entry-text").first.click(force=True, timeout=5_000)
+                    await _human_sleep(0.4, 0.8)
+                    entry = page.locator(".cover-edit-entry-text, div.operator.pointer").first
+                    await entry.wait_for(state="visible", timeout=5_000)
+                    await entry.click(timeout=5_000)
                 except Exception:
                     pass
 
@@ -1700,6 +1749,65 @@ async def _upload_images(page, files: list[str]) -> bool:
     except Exception as e:
         logger.error("[上传图集] 图片上传失败: %s", e)
         return False
+
+
+async def _set_auto_chapters(page) -> None:
+    """打开小红书「添加章节」弹窗，点击「智能生成章节」并在生成完成后保存（非致命）。"""
+    try:
+        chapter_entry = page.get_by_text("添加章节", exact=False).first
+        try:
+            await chapter_entry.wait_for(state="visible", timeout=5000)
+        except Exception:
+            logger.info("[视频章节] 页面未出现「添加章节」入口，跳过")
+            return
+
+        await chapter_entry.scroll_into_view_if_needed()
+        await chapter_entry.click(timeout=5000)
+        logger.info("[视频章节] 已打开章节信息弹窗")
+        await _human_sleep(0.8, 1.4)
+
+        smart_btn = page.get_by_text("智能生成章节", exact=False).first
+        await smart_btn.wait_for(state="visible", timeout=10000)
+        await smart_btn.click(timeout=5000)
+        logger.info("[视频章节] 已点击「智能生成章节」，等待生成结果...")
+
+        generated = False
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            raise_if_page_closed(page)
+            try:
+                body_text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+                if re.search(r"已添加\s*[1-9]\d*\s*个章节", body_text or ""):
+                    generated = True
+                    break
+            except Exception:
+                pass
+            await _human_sleep(1.5, 2.5)
+
+        if generated:
+            save_btn = page.get_by_role("button", name="保存章节").first
+            if await save_btn.count() == 0:
+                save_btn = page.get_by_text("保存章节", exact=True).first
+            await save_btn.click(timeout=5000)
+            await _human_sleep(0.8, 1.3)
+            logger.info("[视频章节] 智能生成章节已完成并保存")
+            return
+
+        logger.warning("[视频章节] 45s 内未生成有效章节，取消弹窗跳过")
+        try:
+            cancel_btn = page.get_by_text("取消", exact=True).last
+            if await cancel_btn.is_visible():
+                await cancel_btn.click(timeout=3000)
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.warning("[视频章节] 智能生成章节失败(非致命): %s", exc)
+        try:
+            cancel_btn = page.get_by_text("取消", exact=True).last
+            if await cancel_btn.is_visible():
+                await cancel_btn.click(timeout=2000)
+        except Exception:
+            pass
 
 
 async def _set_collection(page, collection_id: str, collection_name: str) -> None:
