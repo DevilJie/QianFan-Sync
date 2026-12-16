@@ -179,14 +179,36 @@ async def create_persistent_context(
     user_data_dir: str,
     headless: bool = False,
 ):
-    """异步入口：登录扫码用持久化 context（no_viewport，跟随窗口自适应）。"""
+    """异步入口：登录扫码或长期保活发布用持久化 context（no_viewport，保留本地缓存与站点存储）。"""
     from cloakbrowser import launch_persistent_context_async
-    return await launch_persistent_context_async(
+    context = await launch_persistent_context_async(
         user_data_dir,
         headless=headless,
         no_viewport=True,
         args=["--window-size=1920,1080", "--start-maximized"],
     )
+    if headless is False:
+        task = asyncio.current_task()
+        context._is_close_by_code = False
+
+        def _on_ctx_closed():
+            if not context._is_close_by_code and task is not None and not task.done():
+                logger.info("[浏览器] 检测到用户关闭了持久化浏览器，取消当前发布任务")
+                task.cancel()
+
+        try:
+            context.on("close", _on_ctx_closed)
+        except Exception:
+            pass
+
+        _orig_close = context.close
+
+        async def _safe_close(*args, **kwargs):
+            context._is_close_by_code = True
+            return await _orig_close(*args, **kwargs)
+
+        context.close = _safe_close
+    return context
 
 
 # ──────────── 同步入口 ────────────

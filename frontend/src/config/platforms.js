@@ -103,10 +103,11 @@ export const PLATFORMS = {
       // 原创声明:选择了「来源转载」时禁用(转载内容不能声明原创),并自动还原为非原创。
       // disabledWhen 条件命中时单选项灰掉不可勾。
       { key: 'isOriginal', label: '原创声明', type: 'radio', options: [{ label: '原创', value: true }, { label: '非原创', value: false }], disabledWhen: { key: 'xhsSourceType', value: 'repost' } },
+      { key: 'xhsAutoChapter', label: '视频章节', type: 'radio', options: [{ label: '不添加', value: false }, { label: '自动智能生成章节', value: true }] },
       { key: 'scheduleTime', label: '定时发布', type: 'datetime', placeholder: '选择时间' },
       { key: 'videoFormat', label: '视频格式', type: 'radio', options: [{ label: '横版', value: 'landscape' }, { label: '竖版', value: 'portrait' }] },
     ],
-    defaultSettings: { title: '', description: '', aiContent: '', isOriginal: false, scheduleTime: '', videoFormat: '', enableTimer: false, xhsSourceType: '', xhsShootLocation: '', xhsShootDate: '', xhsRepostSource: '' },
+    defaultSettings: { title: '', description: '', aiContent: '', isOriginal: false, xhsAutoChapter: false, scheduleTime: '', videoFormat: '', enableTimer: false, xhsSourceType: '', xhsShootLocation: '', xhsShootDate: '', xhsRepostSource: '' },
   },
   CHANNELS: {
     id: 2,

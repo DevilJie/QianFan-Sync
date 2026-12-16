@@ -1128,6 +1128,7 @@ def postVideo():
                 xhs_shoot_location=data.get('xhsShootLocation', ''),
                 xhs_shoot_date=data.get('xhsShootDate', ''),
                 xhs_repost_source=data.get('xhsRepostSource', ''),
+                xhs_auto_chapter=bool(data.get('xhsAutoChapter', False)),
                 # B 站合集(账号级)
                 bili_collection_name=data.get('biliCollectionName', ''),
                 # 视频号合集(账号级)

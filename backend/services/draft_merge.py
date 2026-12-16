@@ -156,7 +156,7 @@ def merge_config(common, platform_default, platform_ov, account_ov):
         )
 
     # 布尔字段单独用 _first_bool（False 是有效值，不能用 _first_truthy 跳过）
-    for field in ['extendLink', 'vivoDistribution']:
+    for field in ['extendLink', 'vivoDistribution', 'xhsAutoChapter']:
         platform_specific[field] = _first_bool(
             account_ov.get(field), platform_ov.get(field), platform_default.get(field)
         )
@@ -523,6 +523,7 @@ def build_platform_kwargs(merged, common, account):
         'xhs_shoot_location': merged.get('xhsShootLocation', '') or '',
         'xhs_shoot_date': merged.get('xhsShootDate', '') or '',
         'xhs_repost_source': merged.get('xhsRepostSource', '') or '',
+        'xhs_auto_chapter': bool(merged.get('xhsAutoChapter')),
         # B 站合集(账号级)
         'bili_collection_name': merged.get('biliCollectionName', '') or '',
         # B 站参与话题/可见范围/互动设置/粉丝动态
