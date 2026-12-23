@@ -97,6 +97,16 @@
                   class="row-cancel"
                   @click.stop="cancelOne(it)"
                 >取消</button>
+                <button
+                  v-if="it.status === 'failed'"
+                  type="button"
+                  class="row-retry"
+                  :disabled="retryingIds.has(it.id) || retryingAll"
+                  @click.stop="retryOne(g, it)"
+                >
+                  <el-icon :class="{ spin: retryingIds.has(it.id) }"><RefreshRight /></el-icon>
+                  <span>{{ retryingIds.has(it.id) ? '重发中…' : '重发' }}</span>
+                </button>
                 <a v-if="it.publish_url" :href="it.publish_url" target="_blank" class="row-link">查看</a>
               </div>
               <div
@@ -118,6 +128,13 @@
       <div class="dialog-footer-right" data-tour="btp-footer">
         <template v-if="allDone">
           <el-button @click="$emit('update:visible', false)">关闭</el-button>
+          <el-button
+            v-if="failedCount > 0"
+            type="warning"
+            :loading="retryingAll"
+            :disabled="retryingIds.size > 0"
+            @click="retryAllFailed"
+          >重发失败项 ({{ failedCount }})</el-button>
           <el-button type="primary" @click="$emit('go-history')">去发布历史</el-button>
         </template>
         <template v-else>
@@ -144,8 +161,9 @@
 <script setup>
 import { ref, computed, watch, onBeforeUnmount, onMounted, triggerRef } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Loading, Clock, CircleCheckFilled, CircleCloseFilled, VideoCameraFilled, ArrowDown, Timer, QuestionFilled } from '@element-plus/icons-vue'
+import { Loading, Clock, CircleCheckFilled, CircleCloseFilled, VideoCameraFilled, ArrowDown, Timer, QuestionFilled, RefreshRight } from '@element-plus/icons-vue'
 import { historyApi, taskApi } from '@/api/v2'
+import { shouldAutoExpandGroup, collectFailedItems, markTaskQueuedInBatches } from '@/utils/batchProgress'
 import GuideTour from '@/components/GuideTour.vue'
 import { videoProgressGuideSteps } from '@/config/guides'
 
@@ -179,17 +197,19 @@ const batches = ref([])
 // 展开/收起的手动覆盖记录（isExpanded 依据运行态自动判定 + 这两个集合微调）
 const manualExpanded = ref(new Set())
 const manualCollapsed = ref(new Set())
+const retryingIds = ref(new Set())
+const retryingAll = ref(false)
 
 function isGroupExpanded(g) {
-  const running = g.items.some(it => it.status === 'running')
-  // 发布中的卡片默认展开（除非用户手动收起）；其余默认收起（除非用户手动展开）
-  if (running) return !manualCollapsed.value.has(g.id)
+  const autoExpand = shouldAutoExpandGroup(g.items)
+  // 发布中或失败的卡片默认展开（除非用户手动收起）；其余默认收起（除非用户手动展开）
+  if (autoExpand) return !manualCollapsed.value.has(g.id)
   return manualExpanded.value.has(g.id)
 }
 
 function toggleExpand(g) {
-  const running = g.items.some(it => it.status === 'running')
-  const target = running ? manualCollapsed : manualExpanded
+  const autoExpand = shouldAutoExpandGroup(g.items)
+  const target = autoExpand ? manualCollapsed : manualExpanded
   const next = new Set(target.value)
   if (next.has(g.id)) next.delete(g.id)
   else next.add(g.id)
@@ -333,6 +353,67 @@ async function cancelOne(it) {
   }
 }
 
+async function retryOne(group, item) {
+  if (item.status !== 'failed' || retryingIds.value.has(item.id) || retryingAll.value) return
+  const nextRetrying = new Set(retryingIds.value)
+  nextRetrying.add(item.id)
+  retryingIds.value = nextRetrying
+  try {
+    await taskApi.retryTask(item.id)
+    markTaskQueuedInBatches(batches.value, item.id)
+    const nextCollapsed = new Set(manualCollapsed.value)
+    nextCollapsed.delete(group.id)
+    manualCollapsed.value = nextCollapsed
+    triggerRef(batches)
+    startTracking()
+    await refreshBatch(group.id)
+    ElMessage.success(`已重新提交「${item.account_name}」（${item.platform}）`)
+  } catch (e) {
+    ElMessage.error(`重发失败：${e?.message || '请前往发布历史重新发布'}`)
+  } finally {
+    const doneRetrying = new Set(retryingIds.value)
+    doneRetrying.delete(item.id)
+    retryingIds.value = doneRetrying
+  }
+}
+
+async function retryAllFailed() {
+  if (retryingAll.value || retryingIds.value.size > 0) return
+  const failedEntries = collectFailedItems(batches.value)
+  if (failedEntries.length === 0) return
+  retryingAll.value = true
+  let okCount = 0
+  let failCount = 0
+  try {
+    const nextCollapsed = new Set(manualCollapsed.value)
+    for (const { batchId, item } of failedEntries) {
+      try {
+        await taskApi.retryTask(item.id)
+        markTaskQueuedInBatches(batches.value, item.id)
+        nextCollapsed.delete(batchId)
+        okCount += 1
+      } catch {
+        failCount += 1
+      }
+    }
+    if (okCount > 0) {
+      manualCollapsed.value = nextCollapsed
+      triggerRef(batches)
+      startTracking()
+      await refreshAll()
+    }
+    if (okCount > 0 && failCount === 0) {
+      ElMessage.success(`已重新提交 ${okCount} 个失败任务`)
+    } else if (okCount > 0 && failCount > 0) {
+      ElMessage.warning(`已重新提交 ${okCount} 个失败任务，${failCount} 个提交失败（可前往发布历史重试）`)
+    } else {
+      ElMessage.error('重发失败，请前往发布历史重新发布')
+    }
+  } finally {
+    retryingAll.value = false
+  }
+}
+
 async function cancelAllActive() {
   const active = allItems.value.filter(it => isActive(it.status))
   if (!active.length) return
@@ -446,6 +527,17 @@ function stopTracking() {
   if (tickerTimer) { clearInterval(tickerTimer); tickerTimer = null }
 }
 
+function startTracking() {
+  if (!props.visible) return
+  if (!eventSource) connectSSE()
+  if (!pollTimer) pollTimer = setInterval(refreshAll, 5000)
+  if (!tickerTimer) {
+    tickerTimer = setInterval(() => {
+      countdownNow.value = Date.now()
+    }, 1000)
+  }
+}
+
 // 每秒刷新倒计时文本（仅在弹窗打开期间跑，关闭即停）
 let tickerTimer = null
 
@@ -461,13 +553,11 @@ watch(
       batches.value = []
       manualExpanded.value = new Set()
       manualCollapsed.value = new Set()
+      retryingIds.value = new Set()
+      retryingAll.value = false
       countdownNow.value = Date.now()
       refreshAll()
-      connectSSE()
-      pollTimer = setInterval(refreshAll, 5000)
-      tickerTimer = setInterval(() => {
-        countdownNow.value = Date.now()
-      }, 1000)
+      startTracking()
     } else {
       // 保险：弹窗关闭时结束可能还开着的引导
       btpTourRef.value?.stop()
@@ -791,6 +881,33 @@ onBeforeUnmount(stopTracking)
         opacity: 0.75;
 
         &:hover { opacity: 1; text-decoration: underline; }
+      }
+
+      .row-retry {
+        flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 9px;
+        border-radius: 6px;
+        font-size: 12px;
+        line-height: 1.2;
+        border: 1px solid color-mix(in srgb, $brand-start 55%, transparent);
+        background: color-mix(in srgb, $brand-start 16%, transparent);
+        color: #c4b5fd;
+        cursor: pointer;
+        transition: all 0.15s ease;
+
+        &:hover:not(:disabled) {
+          background: $brand-start;
+          border-color: $brand-start;
+          color: #fff;
+        }
+
+        &:disabled {
+          opacity: 0.55;
+          cursor: not-allowed;
+        }
       }
 
       .row-link {

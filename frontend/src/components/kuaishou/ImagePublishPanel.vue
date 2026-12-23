@@ -18,9 +18,7 @@
       <div class="setting-label">标签</div>
       <div class="setting-hint">输入标签内容，按回车确认（最多 4 个）</div>
       <el-input v-model="tagInput" placeholder="输入标签内容，按回车添加" @keyup.enter="addTag" clearable :disabled="disabled" />
-      <div v-if="form.tags && form.tags.length > 0" class="tags-list">
-        <el-tag v-for="(tag, index) in form.tags" :key="index" closable @close="removeTag(index)" size="small" :disable-transitions="false">#{{ tag }}</el-tag>
-      </div>
+      <DraggableTagList v-model="form.tags" :disabled="disabled" class="tags-list" />
     </div>
 
     <div class="setting-card">
@@ -54,6 +52,7 @@
 import { ref, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useAccountStore } from '@/stores/account'
+import DraggableTagList from '@/components/common/DraggableTagList.vue'
 import { imagePublishApi } from '@/api/imagePublish'
 import { PLATFORMS } from '@/config/platforms'
 import { useChannelForm } from '@/composables/useChannelForm'
@@ -148,8 +147,6 @@ function addTag() {
   form.tags.push(tag)
   tagInput.value = ''
 }
-
-function removeTag(index) { form.tags.splice(index, 1) }
 
 // 自动提取描述中的 #xxx 到标签数组(快手最多 4 个)
 useAutoExtractHashtags({
