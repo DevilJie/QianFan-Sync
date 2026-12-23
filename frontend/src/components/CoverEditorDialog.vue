@@ -30,15 +30,29 @@
             class="crop-canvas-wrap"
             ref="canvasWrapRef"
             @wheel.prevent="onWheel"
-            @pointerdown="onPointerDown"
           >
-            <canvas ref="cropCanvasRef" class="crop-canvas" :style="canvasStyle"></canvas>
-            <div class="crop-selection" :style="cropSelectionStyle">
+            <canvas
+              ref="cropCanvasRef"
+              class="crop-canvas"
+              @pointerdown="onBackdropPointerDown"
+            ></canvas>
+            <div
+              class="crop-selection"
+              :style="cropSelectionStyle"
+              @pointerdown.stop="onBoxPointerDown"
+            >
+              <div class="crop-grid-lines"></div>
               <div class="crop-ratio-badge">{{ currentRatioLabel }}</div>
+              <div
+                v-for="handle in ['nw', 'ne', 'sw', 'se']"
+                :key="handle"
+                :class="['crop-handle', `handle-${handle}`]"
+                @pointerdown.stop="onHandlePointerDown($event, handle)"
+              ></div>
             </div>
-            <div class="crop-hint">滚轮缩放 · 拖动移动</div>
           </div>
         </div>
+        <div v-if="currentImageSrc" class="crop-hint">拖动选框 · 四角缩放 · 框外重绘 · 滚轮缩放</div>
       </div>
 
       <!-- 右侧：尺寸 tab + 时间轴 + 操作（侧栏） -->
@@ -66,6 +80,29 @@
             <span class="sidebar-hint">拖动选帧</span>
           </div>
           <VideoTimeline :frames="frames" :duration="videoDuration" :extracting="extracting" v-model="selectedSecond" @update:modelValue="onTimelineSelect" />
+        </div>
+
+        <!-- 裁剪缩放 -->
+        <div class="sidebar-block" v-if="currentImageSrc">
+          <div class="sidebar-label">
+            裁剪缩放
+            <span class="sidebar-hint">{{ currentZoom.toFixed(1) }}x</span>
+          </div>
+          <div class="crop-zoom-row">
+            <el-slider
+              v-model="currentZoom"
+              :min="1"
+              :max="5"
+              :step="0.05"
+              :show-tooltip="false"
+              size="small"
+              class="crop-zoom-slider"
+            />
+            <button type="button" class="reset-crop-btn" @click="resetActiveCrop">
+              <el-icon :size="13"><RefreshLeft /></el-icon>
+              <span>重置选框</span>
+            </button>
+          </div>
         </div>
 
         <!-- 图片来源 -->
@@ -105,10 +142,19 @@
 <script setup>
 import { ref, reactive, computed, nextTick, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Upload, Picture, PictureFilled, Check } from '@element-plus/icons-vue'
+import { Upload, Picture, PictureFilled, Check, RefreshLeft } from '@element-plus/icons-vue'
 import { materialsApi } from '@/api/materials'
 import { getFileUrl } from '@/utils/storage'
 import { frameApi } from '@/api/frame'
+import { isProtectedUserCover } from '@/utils/coverSync'
+import {
+  initCropBox,
+  moveCropBox,
+  resizeCropBox,
+  drawCropBoxFromAnchor,
+  scaleCropBoxToZoom,
+  getCropZoom,
+} from '@/utils/coverCropBox'
 import VideoTimeline from './VideoTimeline.vue'
 import MaterialSelectDialog from './MaterialSelectDialog.vue'
 import GuideTour from '@/components/GuideTour.vue'
@@ -166,9 +212,23 @@ const canvasWrapRef = ref(null)
 const fileInputRef = ref(null)
 const materialSelectRef = ref(null)
 const dragState = ref(null)
+const blobUrls = new Set()
 
-// 每个 ratio 一个独立的裁剪面板状态（图片源、缩放、偏移各自隔离）
-// panels: { '4:3': { imageSrc, img, zoom, offset, displayScale, cropRect }, ... }
+function trackBlobUrl(url) {
+  if (typeof url === 'string' && url.startsWith('blob:')) {
+    blobUrls.add(url)
+  }
+  return url
+}
+
+function revokeAllBlobUrls() {
+  for (const url of blobUrls) {
+    try { URL.revokeObjectURL(url) } catch { /* ignore */ }
+  }
+  blobUrls.clear()
+}
+
+// 每个 ratio 一个独立的裁剪面板状态（图片源、自然像素裁剪框各自隔离）
 const panels = reactive({})
 const activeTab = ref('4:3')
 
@@ -183,39 +243,53 @@ const aspectRatio = computed(() => {
   return w / h
 })
 
-// 裁剪框固定居中（与图片同比例 / 共享 displayScale，避免依赖 canvas DOM 尺寸来回切换错位）
-const cropSelectionStyle = computed(() => {
-  const p = activePanel.value
-  if (!p || !p.img) return { left: 0, top: 0, width: 0, height: 0 }
-  const s = p.displayScale
-  const selW = p.cropRect.w * s
-  const selH = p.cropRect.h * s
-  // canvas 总尺寸 = 图片 × displayScale（与 redrawActivePanel 里 canvas.width = img.width * s 一致）
-  const cwTotal = p.img.width * s
-  const chTotal = p.img.height * s
-  return {
-    left: (cwTotal - selW) / 2 + 'px',
-    top: (chTotal - selH) / 2 + 'px',
-    width: selW + 'px',
-    height: selH + 'px',
-  }
+const currentZoom = computed({
+  get() {
+    const p = activePanel.value
+    if (!p || !p.img) return 1
+    return getCropZoom(p.cropRect, p.img.width, p.img.height, aspectRatio.value)
+  },
+  set(val) {
+    const p = activePanel.value
+    if (!p || !p.img) return
+    const cx = p.cropRect.x + p.cropRect.w / 2
+    const cy = p.cropRect.y + p.cropRect.h / 2
+    p.cropRect = scaleCropBoxToZoom(p.cropRect, val, cx, cy, p.img.width, p.img.height, aspectRatio.value)
+    p.manuallySet = true
+    p.dirty = true
+  },
 })
 
-const canvasStyle = computed(() => {
+// 裁剪框直接映射自自然像素坐标 × displayScale
+const cropSelectionStyle = computed(() => {
   const p = activePanel.value
-  if (!p) return { transform: 'none', transformOrigin: '0 0' }
+  if (!p || !p.img) return { left: '0px', top: '0px', width: '0px', height: '0px' }
+  const s = p.displayScale
   return {
-    transform: `translate(${p.offset.x}px, ${p.offset.y}px) scale(${p.zoom})`,
-    transformOrigin: '0 0',
+    left: p.cropRect.x * s + 'px',
+    top: p.cropRect.y * s + 'px',
+    width: p.cropRect.w * s + 'px',
+    height: p.cropRect.h * s + 'px',
   }
 })
 
 function open(orientation) {
   activeOrientation.value = orientation || 'landscape'
-  // 重置：每个 ratio 一个独立面板
+  // 重置：每个 ratio 一个独立面板（自然像素 cropRect）
   Object.keys(panels).forEach((k) => delete panels[k])
   ratioTabs.value.forEach((r) => {
-    panels[r] = { imageSrc: '', img: null, zoom: 1, offset: { x: 0, y: 0 }, displayScale: 1, cropRect: { x: 0, y: 0, w: 0, h: 0 } }
+    panels[r] = {
+      imageSrc: '',
+      img: null,
+      displayScale: 1,
+      cropRect: { x: 0, y: 0, w: 0, h: 0 },
+      manuallySet: false,
+      hadCustomCover: isProtectedUserCover(coverForTab(r)),
+      dirty: false,
+      sourceFile: null,
+      sourceStoredPath: '',
+      fromFrame: undefined,
+    }
   })
   activeTab.value = fillAllMode.value
     ? (ratioTabs.value.find((r) => orientationForRatio(r) === activeOrientation.value) || primaryRatio.value)
@@ -283,18 +357,33 @@ function coverForTab(ratio) {
   return ratio === secondaryRatio.value ? props.coverSecondary : props.coverPrimary
 }
 
-// 若该面板还没有图、但已有 cover，则加载 cover 图
+// 若该面板还没有图、但已有 cover，则优先加载未裁剪原图（_sourceStoredPath > _fromFrame > url）
 function maybeLoadPanelCover(ratio) {
   const p = panels[ratio]
   if (!p || p.imageSrc) return
   const cover = coverForTab(ratio)
-  if (cover?.url) {
+  if (!cover) return
+  if (cover._sourceStoredPath) {
+    loadImageToPanel(ratio, getFileUrl(cover._sourceStoredPath), {
+      markManual: false,
+      sourceFile: null,
+      sourceStoredPath: cover._sourceStoredPath,
+      fromFrame: cover._fromFrame,
+    })
+    return
+  }
+  if (cover.url) {
     let src = cover.url
     if (cover._fromFrame !== undefined) {
       const materialId = currentVideoMaterialId()
       if (materialId) src = frameApi.getFrameImageUrl(materialId, cover._fromFrame, false)
     }
-    loadImageToPanel(ratio, src)
+    loadImageToPanel(ratio, src, {
+      markManual: false,
+      sourceFile: null,
+      sourceStoredPath: cover.stored_path || '',
+      fromFrame: cover._fromFrame,
+    })
   }
 }
 
@@ -306,63 +395,76 @@ function switchTab(tab) {
 }
 
 // 为某面板加载图片
-function loadImageToPanel(ratio, src) {
+function loadImageToPanel(ratio, src, { markManual = false, sourceFile = null, sourceStoredPath = '', fromFrame = undefined } = {}) {
   const p = panels[ratio]
   if (!p) return
   p.imageSrc = src
   const img = new Image()
-  img.crossOrigin = 'anonymous'
+  if (!src.startsWith('blob:')) {
+    img.crossOrigin = 'anonymous'
+  }
   img.onload = () => {
+    if (p.imageSrc !== src) return
     p.img = img
+    p.sourceFile = sourceFile
+    p.sourceStoredPath = sourceStoredPath
+    p.fromFrame = fromFrame
+    if (markManual) {
+      p.manuallySet = true
+      p.dirty = true
+    }
     initPanelCropRect(ratio, img)
     if (ratio === activeTab.value) nextTick(() => redrawActivePanel())
+  }
+  img.onerror = () => {
+    if (p.imageSrc === src) {
+      ElMessage.error('图片加载失败')
+    }
   }
   img.src = src
 }
 
-// 计算某面板的裁剪框（居中、撑满最大、锁定该 ratio）
+// 计算某面板的裁剪框（自然像素坐标，居中、撑满最大、锁定该 ratio）
 function initPanelCropRect(ratio, img) {
   const p = panels[ratio]
-  if (!p) return
+  if (!p || !img) return
   const [w, h] = ratio.split(':').map(Number)
-  const r = w / h
-  let rw = img.width
-  let rh = rw / r
-  if (rh > img.height) { rh = img.height; rw = rh * r }
-  p.cropRect.x = (img.width - rw) / 2
-  p.cropRect.y = (img.height - rh) / 2
-  p.cropRect.w = rw
-  p.cropRect.h = rh
-  p.zoom = 1
-  p.offset.x = 0
-  p.offset.y = 0
+  p.cropRect = initCropBox(img.width, img.height, w / h)
 }
 
-// 把当前激活面板的图重画到 canvas
+function resetActiveCrop() {
+  const p = activePanel.value
+  if (!p || !p.img) return
+  initPanelCropRect(activeTab.value, p.img)
+  p.manuallySet = true
+  p.dirty = true
+}
+
+// 把当前激活面板的图重画到 canvas（始终完整显示原图，无 transform）
 function redrawActivePanel() {
   const canvas = cropCanvasRef.value
   const p = activePanel.value
   if (!canvas || !p || !p.img) return
-  const maxW = 520
-  const maxH = 380
+  const maxW = 540
+  const maxH = 400
   const scale = Math.min(maxW / p.img.width, maxH / p.img.height, 1)
   p.displayScale = scale
-  canvas.width = p.img.width * scale
-  canvas.height = p.img.height * scale
+  canvas.width = Math.round(p.img.width * scale)
+  canvas.height = Math.round(p.img.height * scale)
   const ctx = canvas.getContext('2d')
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
   ctx.drawImage(p.img, 0, 0, canvas.width, canvas.height)
-  clampPanelOffset(p)
 }
 
 function onTimelineSelect(seconds) {
   const materialId = currentVideoMaterialId()
   const url = frameApi.getFrameImageUrl(materialId, seconds, false)
-  loadImageToPanel(activeTab.value, url)
+  loadImageToPanel(activeTab.value, url, { markManual: true, sourceFile: null, sourceStoredPath: '', fromFrame: seconds })
 }
 
 function onMaterialSelect(material) {
   const url = material.url || getFileUrl(material.stored_path)
-  loadImageToPanel(activeTab.value, url)
+  loadImageToPanel(activeTab.value, url, { markManual: true, sourceFile: null, sourceStoredPath: material.stored_path || '', fromFrame: undefined })
 }
 
 function triggerLocalUpload() { fileInputRef.value?.click() }
@@ -370,78 +472,122 @@ function triggerLocalUpload() { fileInputRef.value?.click() }
 function onLocalFileSelected(e) {
   const file = e.target.files?.[0]
   if (!file) return
-  const url = URL.createObjectURL(file)
-  loadImageToPanel(activeTab.value, url)
+  const url = trackBlobUrl(URL.createObjectURL(file))
+  loadImageToPanel(activeTab.value, url, { markManual: true, sourceFile: file, sourceStoredPath: '', fromFrame: undefined })
   e.target.value = ''
 }
 
-// 滚轮缩放图片：以鼠标位置为锚点
-function onWheel(e) {
-  const p = activePanel.value
-  if (!p || !p.img) return
-  const oldZoom = p.zoom
-  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
-  let newZoom = oldZoom * factor
-  newZoom = Math.max(1, Math.min(8, newZoom))
-  if (newZoom === oldZoom) return
-  const rect = cropCanvasRef.value.getBoundingClientRect()
-  const mx = e.clientX - rect.left
-  const my = e.clientY - rect.top
-  p.offset.x = mx - (mx - p.offset.x) * (newZoom / oldZoom)
-  p.offset.y = my - (my - p.offset.y) * (newZoom / oldZoom)
-  p.zoom = newZoom
-  clampPanelOffset(p)
+function attachDragListeners(onMove) {
+  const handleMove = (ev) => {
+    if (!dragState.value) return
+    onMove(ev)
+  }
+  const handleUp = () => {
+    dragState.value = null
+    window.removeEventListener('pointermove', handleMove)
+    window.removeEventListener('pointerup', handleUp)
+    window.removeEventListener('pointercancel', handleUp)
+  }
+  window.addEventListener('pointermove', handleMove)
+  window.addEventListener('pointerup', handleUp)
+  window.addEventListener('pointercancel', handleUp)
 }
 
-// 拖动平移图片
-function onPointerDown(e) {
+// 滚轮缩放裁剪选框：以鼠标位置在原图中的坐标为锚点
+function onWheel(e) {
+  const p = activePanel.value
+  const canvas = cropCanvasRef.value
+  if (!p || !p.img || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  const anchorImgX = (e.clientX - rect.left) / p.displayScale
+  const anchorImgY = (e.clientY - rect.top) / p.displayScale
+  const oldZoom = getCropZoom(p.cropRect, p.img.width, p.img.height, aspectRatio.value)
+  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+  const newZoom = Math.max(1, Math.min(5, oldZoom * factor))
+  if (Math.abs(newZoom - oldZoom) < 1e-4) return
+  p.cropRect = scaleCropBoxToZoom(p.cropRect, newZoom, anchorImgX, anchorImgY, p.img.width, p.img.height, aspectRatio.value)
+  p.manuallySet = true
+  p.dirty = true
+}
+
+// 拖动裁剪框内部：平移裁剪框
+function onBoxPointerDown(e) {
   const p = activePanel.value
   if (!p || !p.img) return
   e.preventDefault()
-  try { e.target.setPointerCapture(e.pointerId) } catch {}
   dragState.value = {
-    startX: e.clientX, startY: e.clientY,
-    origX: p.offset.x, origY: p.offset.y,
-    pointerId: e.pointerId,
+    mode: 'move',
+    startX: e.clientX,
+    startY: e.clientY,
+    origBox: { ...p.cropRect },
   }
-  const onMove = (ev) => {
-    if (!dragState.value) return
+  attachDragListeners((ev) => {
     const pp = activePanel.value
-    pp.offset.x = dragState.value.origX + (ev.clientX - dragState.value.startX)
-    pp.offset.y = dragState.value.origY + (ev.clientY - dragState.value.startY)
-    clampPanelOffset(pp)
-  }
-  const onUp = () => {
-    dragState.value = null
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onUp)
-    window.removeEventListener('pointercancel', onUp)
-  }
-  window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', onUp)
-  window.addEventListener('pointercancel', onUp)
+    if (!pp || !pp.img || !dragState.value) return
+    const dxImg = (ev.clientX - dragState.value.startX) / pp.displayScale
+    const dyImg = (ev.clientY - dragState.value.startY) / pp.displayScale
+    pp.cropRect = moveCropBox(dragState.value.origBox, dxImg, dyImg, pp.img.width, pp.img.height)
+    pp.manuallySet = true
+    pp.dirty = true
+  })
 }
 
-// 约束：图片覆盖裁剪框四边（不露白）
-function clampPanelOffset(p) {
+// 拖动四角手柄：锁定比例缩放裁剪框
+function onHandlePointerDown(e, handle) {
+  const p = activePanel.value
+  if (!p || !p.img) return
+  e.preventDefault()
+  dragState.value = {
+    mode: 'resize',
+    handle,
+    startX: e.clientX,
+    startY: e.clientY,
+    origBox: { ...p.cropRect },
+  }
+  attachDragListeners((ev) => {
+    const pp = activePanel.value
+    if (!pp || !pp.img || !dragState.value) return
+    const dxImg = (ev.clientX - dragState.value.startX) / pp.displayScale
+    const dyImg = (ev.clientY - dragState.value.startY) / pp.displayScale
+    pp.cropRect = resizeCropBox(dragState.value.origBox, handle, dxImg, dyImg, pp.img.width, pp.img.height, aspectRatio.value)
+    pp.manuallySet = true
+    pp.dirty = true
+  })
+}
+
+// 在裁剪框外部按住拖动：自由框选新裁剪区域（锁定比例）
+function onBackdropPointerDown(e) {
+  const p = activePanel.value
   const canvas = cropCanvasRef.value
-  if (!canvas || !p) return
-  const selW = p.cropRect.w * p.displayScale
-  const selH = p.cropRect.h * p.displayScale
-  const selX = (canvas.width - selW) / 2
-  const selY = (canvas.height - selH) / 2
-  const dispW = canvas.width * p.zoom
-  const dispH = canvas.height * p.zoom
-  const minX = selX + selW - dispW
-  const maxX = selX
-  const minY = selY + selH - dispH
-  const maxY = selY
-  p.offset.x = Math.max(minX, Math.min(maxX, p.offset.x))
-  p.offset.y = Math.max(minY, Math.min(maxY, p.offset.y))
+  if (!p || !p.img || !canvas) return
+  e.preventDefault()
+  const rect = canvas.getBoundingClientRect()
+  const anchorX = (e.clientX - rect.left) / p.displayScale
+  const anchorY = (e.clientY - rect.top) / p.displayScale
+  dragState.value = {
+    mode: 'draw',
+    startX: e.clientX,
+    startY: e.clientY,
+    anchorX,
+    anchorY,
+    moved: false,
+  }
+  attachDragListeners((ev) => {
+    const pp = activePanel.value
+    if (!pp || !pp.img || !dragState.value) return
+    const dist = Math.hypot(ev.clientX - dragState.value.startX, ev.clientY - dragState.value.startY)
+    if (!dragState.value.moved && dist < 4) return
+    dragState.value.moved = true
+    const curX = (ev.clientX - rect.left) / pp.displayScale
+    const curY = (ev.clientY - rect.top) / pp.displayScale
+    pp.cropRect = drawCropBoxFromAnchor(dragState.value.anchorX, dragState.value.anchorY, curX, curY, pp.img.width, pp.img.height, aspectRatio.value)
+    pp.manuallySet = true
+    pp.dirty = true
+  })
 }
 
 // 裁剪单个面板并上传，返回 coverData
-async function cropAndUploadPanel(ratio) {
+async function cropAndUploadPanel(ratio, uploadedRawMap) {
   const p = panels[ratio]
   if (!p || !p.img) return null
   const [rw, rh] = ratio.split(':').map(Number)
@@ -454,22 +600,20 @@ async function cropAndUploadPanel(ratio) {
     targetW = 1920
     targetH = Math.round(1920 * rh / rw)
   }
-  const canvas = cropCanvasRef.value
-  // 用该面板的 displayScale 计算源矩形（切换 tab 时 canvas 已重画为当前面板的图）
-  const dispW = p.img.width * p.displayScale
-  const dispH = p.img.height * p.displayScale
-  const selW = p.cropRect.w * p.displayScale
-  const selH = p.cropRect.h * p.displayScale
-  const selX = (dispW - selW) / 2
-  const selY = (dispH - selH) / 2
-  const srcX = (selX - p.offset.x) / p.zoom / p.displayScale
-  const srcY = (selY - p.offset.y) / p.zoom / p.displayScale
-  const srcW = selW / p.zoom / p.displayScale
-  const srcH = selH / p.zoom / p.displayScale
   const offscreen = document.createElement('canvas')
   offscreen.width = targetW
   offscreen.height = targetH
-  offscreen.getContext('2d').drawImage(p.img, srcX, srcY, srcW, srcH, 0, 0, targetW, targetH)
+  offscreen.getContext('2d').drawImage(
+    p.img,
+    p.cropRect.x,
+    p.cropRect.y,
+    p.cropRect.w,
+    p.cropRect.h,
+    0,
+    0,
+    targetW,
+    targetH
+  )
   const blob = await new Promise(resolve => offscreen.toBlob(resolve, 'image/jpeg', 0.92))
   if (!blob) return null
   const formData = new FormData()
@@ -477,7 +621,28 @@ async function cropAndUploadPanel(ratio) {
   const resp = await materialsApi.coversUpload(formData)
   if (resp.code !== 200) return null
   const d = resp.data
-  return { name: d.original_filename, url: getFileUrl(d.stored_path), stored_path: d.stored_path, size: d.file_size, type: d.mime_type }
+  const coverData = { name: d.original_filename, url: getFileUrl(d.stored_path), stored_path: d.stored_path, size: d.file_size, type: d.mime_type }
+  if (typeof p.fromFrame !== 'undefined') {
+    coverData._fromFrame = p.fromFrame
+  }
+  if (p.sourceFile) {
+    let rawStoredPath = uploadedRawMap.get(p.sourceFile)
+    if (rawStoredPath === undefined) {
+      try {
+        const rawFd = new FormData()
+        rawFd.append('file', p.sourceFile, p.sourceFile.name || `cover_source_${Date.now()}.jpg`)
+        const rawResp = await materialsApi.coversUpload(rawFd)
+        rawStoredPath = rawResp?.code === 200 ? (rawResp.data?.stored_path || '') : ''
+      } catch {
+        rawStoredPath = ''
+      }
+      uploadedRawMap.set(p.sourceFile, rawStoredPath)
+    }
+    if (rawStoredPath) coverData._sourceStoredPath = rawStoredPath
+  } else if (p.sourceStoredPath) {
+    coverData._sourceStoredPath = p.sourceStoredPath
+  }
+  return coverData
 }
 
 // 用第一张已有图片补齐所有空面板（居中裁剪 = 默认裁剪）
@@ -490,6 +655,10 @@ function fillMissingPanels() {
     if (!p || p.img) continue
     p.imageSrc = panels[source].imageSrc
     p.img = panels[source].img
+    p.sourceFile = panels[source].sourceFile
+    p.sourceStoredPath = panels[source].sourceStoredPath
+    p.fromFrame = panels[source].fromFrame
+    p.dirty = true
     initPanelCropRect(r, p.img)
   }
   return true
@@ -509,14 +678,15 @@ async function confirmCrop() {
       return
     }
   }
-  // 逐个裁剪上传（裁剪前先把该面板重画到 canvas，确保 canvas 内容匹配）
+  const dirtyRatios = ratioTabs.value.filter((r) => panels[r]?.dirty)
+  const ratiosToSave = dirtyRatios.length > 0
+    ? dirtyRatios
+    : (panels[activeTab.value]?.img ? [activeTab.value] : [])
+  const uploadedRawMap = new Map()
+  // 逐个裁剪上传（直接使用自然像素 cropRect，跳过未改动的已有自定义封面）
   try {
-    for (const r of ratioTabs.value) {
-      activeTab.value = r
-      await nextTick()
-      redrawActivePanel()
-      await nextTick()
-      const coverData = await cropAndUploadPanel(r)
+    for (const r of ratiosToSave) {
+      const coverData = await cropAndUploadPanel(r, uploadedRawMap)
       if (!coverData) {
         ElMessage.error(`${r} 封面保存失败`)
         return
@@ -536,6 +706,7 @@ async function confirmCrop() {
 
 function onClosed() {
   stopPolling()
+  revokeAllBlobUrls()
   frames.value = []
   videoDuration.value = 0
   extracting.value = false
@@ -643,6 +814,8 @@ defineExpose({ open })
   flex: 1;
   min-width: 0;
   display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 // 右侧侧栏：固定宽度，纵向堆叠
@@ -735,10 +908,9 @@ defineExpose({ open })
   position: relative;
   display: inline-block;
   line-height: 0;
-  cursor: grab;
+  cursor: crosshair;
   touch-action: none;
   user-select: none;
-  &:active { cursor: grabbing; }
 }
 
 .crop-canvas {
@@ -750,8 +922,68 @@ defineExpose({ open })
   position: absolute;
   border: 2px solid $brand-start;
   box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55);
+  cursor: move;
+  box-sizing: border-box;
+  touch-action: none;
+}
+
+.crop-grid-lines {
+  position: absolute;
+  inset: 0;
   pointer-events: none;
-  transition: box-shadow 0.15s;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.22) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.22) 1px, transparent 1px);
+  background-size: 33.333% 33.333%;
+}
+
+.crop-handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: #fff;
+  border: 2px solid $brand-start;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  z-index: 2;
+  touch-action: none;
+
+  &.handle-nw { top: -6px; left: -6px; cursor: nwse-resize; }
+  &.handle-ne { top: -6px; right: -6px; cursor: nesw-resize; }
+  &.handle-sw { bottom: -6px; left: -6px; cursor: nesw-resize; }
+  &.handle-se { bottom: -6px; right: -6px; cursor: nwse-resize; }
+}
+
+.crop-zoom-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.crop-zoom-slider {
+  padding: 0 4px;
+}
+
+.reset-crop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid $border;
+  background: rgba($overlay-rgb, 0.04);
+  color: $text-secondary;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.15s ease;
+
+  &:hover {
+    border-color: $brand-start;
+    color: $brand-start;
+    background: rgba($brand-start, 0.08);
+  }
 }
 
 .crop-ratio-badge {
@@ -768,16 +1000,11 @@ defineExpose({ open })
 }
 
 .crop-hint {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  padding: 2px 6px;
-  background: rgba(0, 0, 0, 0.55);
-  border-radius: 3px;
-  font-size: 10px;
-  color: rgba(255, 255, 255, 0.7);
-  pointer-events: none;
-  font-family: monospace;
+  text-align: center;
+  font-size: 11px;
+  color: $text-muted;
+  line-height: 1.4;
+  flex-shrink: 0;
 }
 
 .editor-actions {
