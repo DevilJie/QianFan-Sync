@@ -39,7 +39,13 @@
           placeholder="留空表示清空原值"
         />
       </el-form-item>
-      <el-form-item label="标签">
+      <el-form-item>
+        <template #label>
+          <span class="field-label-row">
+            <span>标签</span>
+            <span v-if="formTags.length > 1" class="field-label-hint">拖动标签可调整顺序</span>
+          </span>
+        </template>
         <div class="tag-input-wrap">
           <el-input
             v-model="tagInput"
@@ -47,15 +53,7 @@
             @keyup.enter="addTag"
             clearable
           />
-          <div v-if="formTags.length > 0" class="tags-list">
-            <el-tag
-              v-for="(tag, index) in formTags"
-              :key="index"
-              closable
-              @close="removeTag(index)"
-              size="small"
-            >#{{ tag }}</el-tag>
-          </div>
+          <DraggableTagList v-model="formTags" class="tags-list" />
         </div>
       </el-form-item>
       <template v-if="showDeclaration">
@@ -161,6 +159,7 @@ import { ElMessage } from 'element-plus'
 import { Guide } from '@element-plus/icons-vue'
 import { DECLARATION_BATCH_OPTIONS } from '@/config/platforms'
 import GuideTour from '@/components/GuideTour.vue'
+import DraggableTagList from '@/components/common/DraggableTagList.vue'
 import { batchSetGuideSteps, GUIDE_KEYS, isGuideDone, markGuideDone } from '@/config/guides'
 
 const MAX_TAGS = 10
@@ -249,10 +248,6 @@ function addTag() {
   tagInput.value = ''
 }
 
-function removeTag(idx) {
-  formTags.value = formTags.value.filter((_, i) => i !== idx)
-}
-
 function handleApply(mode = 'full', scope = 'current') {
   emit('apply', Array.from(checkedKeys.value), {
     title: formTitle.value,
@@ -288,6 +283,18 @@ function handleApply(mode = 'full', scope = 'current') {
   font-size: 18px;
   font-weight: 600;
   color: $text-primary;
+}
+
+.field-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field-label-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: $text-muted;
 }
 
 .bsd-guide-btn {

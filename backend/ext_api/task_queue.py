@@ -732,10 +732,17 @@ class TaskQueue:
             if task.id == task_id and task.status == TaskStatus.FAILED:
                 task.retry_count = 0
                 task.error_message = ""
+                task.started_at = ""
+                task.finished_at = ""
+                task.publish_url = ""
                 task.status = TaskStatus.QUEUED
                 self.completed.remove(task)
+                with self._cancel_lock:
+                    self._cancelled_ids.discard(task.id)
+                    self._queued_ids.add(task.id)
                 asyncio.run_coroutine_threadsafe(self.queue.put(task), self._loop)
                 self._update_db(task)
+                self._notify_status(task)
                 return True
         return False
 

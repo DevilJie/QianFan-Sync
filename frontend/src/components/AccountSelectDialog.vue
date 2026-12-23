@@ -51,7 +51,7 @@
         <div class="account-section-header">
           <span class="account-section-title">账号</span>
           <span class="account-section-count">已选 {{ tempSelectedAccounts.length }} / {{ accountStore.accounts.length }}</span>
-          <el-button size="small" type="primary" plain class="ml-auto" :disabled="validFilteredAccounts.length === 0" @click="toggleSelectAll">
+          <el-button size="small" type="primary" plain class="ml-auto" :disabled="filteredAccounts.length === 0" @click="toggleSelectAll">
             {{ isAllSelected ? '取消全选' : '一键全选' }}
           </el-button>
         </div>
@@ -59,8 +59,9 @@
           <div
             v-for="account in filteredAccounts"
             :key="account.id"
-            :class="['account-card', { selected: tempSelectedAccounts.includes(account.id), disabled: account.status !== '正常' }]"
-            @click="account.status === '正常' && toggleAccount(account.id)"
+            :class="['account-card', { selected: tempSelectedAccounts.includes(account.id), 'needs-login': account.status !== '正常' }]"
+            :title="account.status !== '正常' ? '当前未登录或已失效，选中后将在发布前提示重新登录' : undefined"
+            @click="toggleAccount(account.id)"
           >
             <div class="account-avatar">
               <img v-if="account.avatar" :src="proxyAvatar(account.avatar)" :alt="account.name">
@@ -70,6 +71,9 @@
               <div class="account-name" :title="account.name">{{ account.name }}</div>
               <div class="account-meta">
                 <span class="account-platform">{{ account.platform }}</span>
+                <span v-if="account.status !== '正常'" class="account-status-pill">
+                  {{ account.status === '验证中' ? '验证中' : '待登录' }}
+                </span>
                 <span
                   v-for="tag in account.tags || []"
                   :key="tag.id"
@@ -192,10 +196,6 @@ const filteredAccounts = computed(() => {
   return list
 })
 
-const validFilteredAccounts = computed(() =>
-  filteredAccounts.value.filter(a => a.status === '正常')
-)
-
 const filteredTags = computed(() => {
   const all = accountStore.allTags
   if (!tagKeyword.value.trim()) return all
@@ -204,7 +204,7 @@ const filteredTags = computed(() => {
 })
 
 const isAllSelected = computed(() => {
-  const ids = validFilteredAccounts.value.map(a => a.id)
+  const ids = filteredAccounts.value.map(a => a.id)
   if (ids.length === 0) return false
   return ids.every(id => tempSelectedAccounts.value.includes(id))
 })
@@ -231,10 +231,10 @@ function toggleAccount(id) {
 
 function toggleSelectAll() {
   if (isAllSelected.value) {
-    const visibleIds = new Set(validFilteredAccounts.value.map(a => a.id))
+    const visibleIds = new Set(filteredAccounts.value.map(a => a.id))
     tempSelectedAccounts.value = tempSelectedAccounts.value.filter(id => !visibleIds.has(id))
   } else {
-    const visibleIds = validFilteredAccounts.value.map(a => a.id)
+    const visibleIds = filteredAccounts.value.map(a => a.id)
     const merged = new Set([...tempSelectedAccounts.value, ...visibleIds])
     tempSelectedAccounts.value = [...merged]
   }
@@ -467,9 +467,13 @@ watch(() => props.modelValue, async (visible) => {
     cursor: pointer;
     transition: all $transition-fast;
 
-    &:hover:not(.disabled) {
+    &:hover {
       background: rgba($brand-start, 0.06);
       border-color: $border-active;
+    }
+
+    &.needs-login:not(.selected) {
+      border-color: rgba($warning-color, 0.35);
     }
 
     &.selected {
@@ -481,11 +485,6 @@ watch(() => props.modelValue, async (visible) => {
       // 在浅紫底(rgba brand-start 0.12)上对比度足够, 不再写死白色
       // (亮色模式下白字在浅紫底上完全不可见)
       .account-name { color: $brand-start; font-weight: 600; }
-    }
-
-    &.disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
     }
 
     .account-avatar {
@@ -531,6 +530,19 @@ watch(() => props.modelValue, async (visible) => {
     .account-platform {
       font-size: 10px;
       color: $text-muted;
+    }
+
+    .account-status-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 5px;
+      border: 1px solid rgba($warning-color, 0.45);
+      border-radius: 3px;
+      background: rgba($warning-color, 0.12);
+      color: $warning-color;
+      font-size: 9px;
+      font-weight: 500;
+      line-height: 14px;
     }
 
     .account-tag-pill {

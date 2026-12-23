@@ -18,9 +18,7 @@
       <div class="setting-label">标签</div>
       <div class="setting-hint">输入话题内容,按回车确认(发布时拼成 #话题1 #话题2)</div>
       <el-input v-model="tagInput" placeholder="输入话题内容,按回车添加" @keyup.enter="addTag" clearable :disabled="disabled" />
-      <div v-if="form.tags && form.tags.length > 0" class="tags-list">
-        <el-tag v-for="(tag, index) in form.tags" :key="index" closable @close="removeTag(index)" size="small" :disable-transitions="false">#{{ tag }}</el-tag>
-      </div>
+      <DraggableTagList v-model="form.tags" :disabled="disabled" class="tags-list" />
     </div>
 
     <div class="setting-card" style="grid-column: 1 / -1">
@@ -64,6 +62,7 @@
 import { ref } from 'vue'
 import { Headset } from '@element-plus/icons-vue'
 import { useAccountStore } from '@/stores/account'
+import DraggableTagList from '@/components/common/DraggableTagList.vue'
 import { imagePublishApi } from '@/api/imagePublish'
 import { useChannelForm } from '@/composables/useChannelForm'
 import { useAutoExtractHashtags } from '@/utils/hashtag'
@@ -144,8 +143,6 @@ function addTag() {
   form.tags.push(tag)
   tagInput.value = ''
 }
-
-function removeTag(index) { form.tags.splice(index, 1) }
 
 // 自动提取描述中的 #xxx 到标签数组(alipay 发布时拼成 #话题1 #话题2)
 useAutoExtractHashtags({

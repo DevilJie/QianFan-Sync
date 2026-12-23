@@ -274,6 +274,7 @@
       :results="publishResults"
       :current-account="currentPublishingAccount"
       @cancel="cancelBatch"
+      @retry="retryImageResult"
     />
 
     <!-- Pre-publish Cookie Check Dialog -->
@@ -327,6 +328,7 @@ import OneClickFillDialog from '@/components/OneClickFillDialog.vue'
 import BatchSetDialog from '@/components/BatchSetDialog.vue'
 import { useImageBatchSetApply } from '@/composables/useImageBatchSetApply'
 import { useAutoSave } from '@/composables/useAutoSave'
+import { selectAccountsForPrePublishCheck } from '@/utils/prePublishAccounts'
 
 import DouyinImagePublishPanel from '@/components/douyin/ImagePublishPanel.vue'
 import XiaohongshuImagePublishPanel from '@/components/xiaohongshu/ImagePublishPanel.vue'
@@ -451,8 +453,111 @@ function onChannelConfigChanged() {
   hasChanges.value = true
 }
 
+const lastPublishTasks = new Map()
+let activePublishContext = null
+
 function onPublishResult({ accountName, status, message }) {
-  publishResults.value.push({ label: accountName, status, message })
+  const ctx = activePublishContext
+  const entry = {
+    accountId: ctx?.accountId ?? null,
+    platform: ctx?.platform || '',
+    label: accountName,
+    status,
+    message,
+    retryable: status === 'fail' && ctx?.accountId != null && lastPublishTasks.has(ctx.accountId),
+    retrying: false,
+  }
+  if (ctx && ctx.replaceIndex >= 0 && ctx.replaceIndex < publishResults.value.length) {
+    publishResults.value[ctx.replaceIndex] = entry
+  } else {
+    publishResults.value.push(entry)
+  }
+}
+
+async function runSingleImagePublishTask(task, publishExtra, replaceIndex = -1) {
+  const { account, groupKey, groupName, merged } = task
+  // 平台图集数量上限:超限自动丢弃超出部分(只保留前 N 张)并提示,不阻断发布
+  let images = merged.images || []
+  const imgLimit = PLATFORM_IMAGE_LIMITS[groupKey]
+  if (imgLimit && images.length > imgLimit) {
+    images = images.slice(0, imgLimit)
+    ElMessage.warning(`「${groupName}」图集最多支持 ${imgLimit} 张图片，已自动丢弃超出部分（保留前 ${imgLimit} 张）`)
+  }
+  const commonData = { images, coverImage: merged.coverImage }
+  const panel = getPanel(groupKey)
+  if (!panel) return
+
+  // 备份 panel 原状态（含 platformConfig 中的平台特定字段如 selectedMusic / hotspotId / mini_link / activities 等）
+  const originalConfigs = panel.getConfigs()
+  const originalPlatformConfig = originalConfigs.platformConfig || {}
+  const originalAccountOverrides = originalConfigs.accountOverrides || {}
+
+  // 选择性更新 platformConfig 的 9 个标准字段，保留其他平台特定字段不被覆盖
+  const STANDARD_FIELDS = [
+    'title', 'description', 'tags', 'images', 'coverImage',
+    'enableTimer', 'scheduleTime', 'aiContent', 'isOriginal'
+  ]
+  const updatedPlatformConfig = { ...originalPlatformConfig }
+  for (const field of STANDARD_FIELDS) {
+    if (field in merged) {
+      updatedPlatformConfig[field] = Array.isArray(merged[field])
+        ? [...merged[field]]
+        : merged[field]
+    }
+  }
+
+  // 注入 panel：platformConfig 保留所有平台特定字段 + 9 标准字段已更新；
+  // accountOverrides[id] 在 panel 原有 override（含音乐等平台特定字段）基础上叠加 merged，
+  // 否则 resolveAccountConfig 只产出 9 标准字段，会丢掉 selectedMusicId/musicTitle 等字段
+  panel.restoreConfigs(
+    updatedPlatformConfig,
+    {
+      ...originalAccountOverrides,
+      [account.id]: { ...(originalAccountOverrides[account.id] || {}), ...merged },
+    }
+  )
+  activePublishContext = {
+    accountId: account.id,
+    platform: account.platform || '',
+    replaceIndex,
+  }
+  try {
+    await panel.publish(account.id, account.name, commonData, publishExtra)
+  } finally {
+    activePublishContext = null
+    // 恢复原 panel 状态（restoreConfigs 是整体重置，所以必须用完整备份）
+    panel.restoreConfigs(
+      originalPlatformConfig,
+      originalAccountOverrides
+    )
+  }
+}
+
+async function retryImageResult(result) {
+  if (!result || result.retrying || result.accountId == null) return
+  const saved = lastPublishTasks.get(result.accountId)
+  if (!saved) {
+    ElMessage.warning('未找到该账号的发布快照，请重新发起发布')
+    return
+  }
+  const idx = publishResults.value.indexOf(result)
+  if (idx < 0) return
+  result.retrying = true
+  currentPublishingAccount.value = saved.account.name
+  try {
+    await runSingleImagePublishTask(saved, saved.publishExtra, idx)
+    const updated = publishResults.value[idx]
+    if (updated?.status === 'success') {
+      ElMessage.success(`「${saved.account.name}」重发成功`)
+    } else if (updated?.status === 'fail') {
+      ElMessage.error(`「${saved.account.name}」重发失败：${updated.message || '请稍后重试'}`)
+    }
+  } finally {
+    if (publishResults.value[idx]) {
+      publishResults.value[idx].retrying = false
+    }
+    currentPublishingAccount.value = ''
+  }
 }
 
 function hasAccountOverride(accountId) {
@@ -803,9 +908,10 @@ async function publishAll() {
   }
 
   // ===== 表单校验全部通过后，进行 Cookie 预检 =====
-  // 如果设置为「启动时检测」模式,则跳过发布前预检(两个机制互斥)
-  if (appStore.accountCheckMode === 'pre-publish' && publishAccountIds.size > 0 && prePublishCheckRef.value) {
-    const accountsToCheck = accountStore.accounts.filter(a => publishAccountIds.has(a.id))
+  // pre-publish 模式检查全部所选账号；startup 模式仍对当前未登录/异常账号弹出重新登录提示
+  if (publishAccountIds.size > 0 && prePublishCheckRef.value) {
+    const selectedAccounts = accountStore.accounts.filter(a => publishAccountIds.has(a.id))
+    const accountsToCheck = selectAccountsForPrePublishCheck(selectedAccounts, appStore.accountCheckMode)
     if (accountsToCheck.length > 0) {
       const allValid = await prePublishCheckRef.value.open(accountsToCheck)
       if (!allValid) return  // 用户取消或未全部修复
@@ -815,6 +921,7 @@ async function publishAll() {
   publishing.value = true
   publishProgress.value = 0
   publishResults.value = []
+  lastPublishTasks.clear()
   isCancelled.value = false
   currentPublishingAccount.value = ''
   batchPublishDialogVisible.value = true
@@ -831,7 +938,9 @@ async function publishAll() {
     for (const account of group.accounts) {
       if (!publishAccountIds.has(account.id)) continue
       const merged = resolveAccountConfig(group.key, account.id)
-      allTasks.push({ account, groupKey: group.key, groupName: group.name, merged })
+      const task = { account, groupKey: group.key, groupName: group.name, merged }
+      allTasks.push(task)
+      lastPublishTasks.set(account.id, { ...task, publishExtra })
     }
   }
 
@@ -844,65 +953,21 @@ async function publishAll() {
 
   for (let i = 0; i < allTasks.length; i++) {
     if (isCancelled.value) {
-      publishResults.value.push({ label: allTasks[i].account.name, status: 'cancelled', message: '已取消' })
+      publishResults.value.push({
+        accountId: allTasks[i].account.id,
+        platform: allTasks[i].account.platform || '',
+        label: allTasks[i].account.name,
+        status: 'cancelled',
+        message: '已取消',
+        retryable: false,
+        retrying: false,
+      })
       continue
     }
-    const { account, groupKey, groupName, merged } = allTasks[i]
-    currentPublishingAccount.value = account.name
+    const task = allTasks[i]
+    currentPublishingAccount.value = task.account.name
     publishProgress.value = Math.floor((i / allTasks.length) * 100)
-
-    // merged 出的 images / coverImage 走 commonData（panel 默认使用 commonData）
-    // title/description/tags/platformConfig（aiContent/isOriginal 等）走 panel 自身 merged（panel.getMergedConfig）
-    // 平台图集数量上限:超限自动丢弃超出部分(只保留前 N 张)并提示,不阻断发布
-    let images = merged.images || []
-    const imgLimit = PLATFORM_IMAGE_LIMITS[groupKey]
-    if (imgLimit && images.length > imgLimit) {
-      images = images.slice(0, imgLimit)
-      ElMessage.warning(`「${groupName}」图集最多支持 ${imgLimit} 张图片，已自动丢弃超出部分（保留前 ${imgLimit} 张）`)
-    }
-    const commonData = { images, coverImage: merged.coverImage }
-
-    const panel = getPanel(groupKey)
-    if (panel) {
-      // 备份 panel 原状态（含 platformConfig 中的平台特定字段如 selectedMusic / hotspotId / mini_link / activities 等）
-      const originalConfigs = panel.getConfigs()
-      const originalPlatformConfig = originalConfigs.platformConfig || {}
-      const originalAccountOverrides = originalConfigs.accountOverrides || {}
-
-      // 选择性更新 platformConfig 的 9 个标准字段，保留其他平台特定字段不被覆盖
-      const STANDARD_FIELDS = [
-        'title', 'description', 'tags', 'images', 'coverImage',
-        'enableTimer', 'scheduleTime', 'aiContent', 'isOriginal'
-      ]
-      const updatedPlatformConfig = { ...originalPlatformConfig }
-      for (const field of STANDARD_FIELDS) {
-        if (field in merged) {
-          updatedPlatformConfig[field] = Array.isArray(merged[field])
-            ? [...merged[field]]
-            : merged[field]
-        }
-      }
-
-      // 注入 panel：platformConfig 保留所有平台特定字段 + 9 标准字段已更新；
-      // accountOverrides[id] 在 panel 原有 override（含音乐等平台特定字段）基础上叠加 merged，
-      // 否则 resolveAccountConfig 只产出 9 标准字段，会丢掉 selectedMusicId/musicTitle 等字段
-      panel.restoreConfigs(
-        updatedPlatformConfig,
-        {
-          ...originalAccountOverrides,
-          [account.id]: { ...(originalAccountOverrides[account.id] || {}), ...merged },
-        }
-      )
-      try {
-        await panel.publish(account.id, account.name, commonData, publishExtra)
-      } finally {
-        // 恢复原 panel 状态（restoreConfigs 是整体重置，所以必须用完整备份）
-        panel.restoreConfigs(
-          originalPlatformConfig,
-          originalAccountOverrides
-        )
-      }
-    }
+    await runSingleImagePublishTask(task, publishExtra)
   }
 
   publishProgress.value = 100

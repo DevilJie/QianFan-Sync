@@ -18,9 +18,7 @@
       <div class="setting-label">标签</div>
       <div class="setting-hint">输入话题内容,按回车确认(发布时拼成 #话题1 #话题2)</div>
       <el-input v-model="tagInput" placeholder="输入话题内容,按回车添加" @keyup.enter="addTag" clearable :disabled="disabled" />
-      <div v-if="form.tags && form.tags.length > 0" class="tags-list">
-        <el-tag v-for="(tag, index) in form.tags" :key="index" closable @close="removeTag(index)" size="small" :disable-transitions="false">#{{ tag }}</el-tag>
-      </div>
+      <DraggableTagList v-model="form.tags" :disabled="disabled" class="tags-list" />
     </div>
 
     <div class="setting-card" style="grid-column: 1 / -1">
@@ -68,6 +66,7 @@
 <script setup>
 import { ref } from 'vue'
 import { useAccountStore } from '@/stores/account'
+import DraggableTagList from '@/components/common/DraggableTagList.vue'
 import { imagePublishApi } from '@/api/imagePublish'
 import { weixinGzhApi } from '@/api/weixin_gzh'
 import { useChannelForm } from '@/composables/useChannelForm'
@@ -159,8 +158,6 @@ function addTag() {
   form.tags.push(tag)
   tagInput.value = ''
 }
-
-function removeTag(index) { form.tags.splice(index, 1) }
 
 // 贴图合集数据源(后端 type=贴图合集)
 async function fetchGzhImageCollections(keyword) {

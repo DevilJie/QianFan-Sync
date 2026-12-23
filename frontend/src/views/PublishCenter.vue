@@ -195,23 +195,14 @@
             :style="{ borderColor: currentPlatformConfig.color + '26', background: currentPlatformConfig.color + '0a' }"
           >
             <div class="setting-label" :style="{ color: currentPlatformConfig.color }">标签</div>
-            <div class="setting-hint">最多 10 个；发布时快手取前 4 个、抖音取前 5 个（活动及正文话题占用名额）</div>
+            <div class="setting-hint">最多 10 个；发布时快手取前 4 个、抖音取前 5 个（活动及正文话题占用名额）；拖动标签可调整顺序</div>
               <el-input
                 v-model="tagInput"
                 placeholder="输入标签内容，按回车添加"
                 @keyup.enter="addTag"
                 clearable
               />
-              <div v-if="form.tags && form.tags.length > 0" class="tags-list">
-                <el-tag
-                  v-for="(tag, index) in form.tags"
-                  :key="index"
-                  closable
-                  @close="removeTag(index)"
-                  size="small"
-                  :disable-transitions="false"
-                >#{{ tag }}</el-tag>
-              </div>
+              <DraggableTagList v-model="form.tags" class="tags-list" />
               <!-- B 站专属:是否保留系统生成的标签 -->
               <div v-if="selectedPlatform === 'bilibili'" class="tag-option-row">
                 <el-switch v-model="form.biliKeepSystemTags" size="small" />
@@ -1120,6 +1111,8 @@ import { channelsApi } from '@/api/channels'
 import XhsPoiSelect from '@/components/xiaohongshu/PoiSelect.vue'
 import VivoPositionSelect from '@/components/vivo/PositionSelect.vue'
 import RemoteSearchSelect from '@/components/common/RemoteSearchSelect.vue'
+import DraggableTagList from '@/components/common/DraggableTagList.vue'
+import { selectAccountsForPrePublishCheck } from '@/utils/prePublishAccounts'
 import PrePublishCheckDialog from '@/components/PrePublishCheckDialog.vue'
 import GuangheItemPicker from '@/components/GuangheItemPicker.vue'
 import JdItemPicker from '@/components/JdItemPicker.vue'
@@ -1979,10 +1972,6 @@ function addTag() {
   }
   form.tags.push(tag)
   tagInput.value = ''
-}
-
-function removeTag(index) {
-  form.tags.splice(index, 1)
 }
 
 // 自动提取描述中的 #xxx 到标签数组,并从描述中清除 #xxx 字样
@@ -3514,19 +3503,16 @@ async function startBatchPublish() {
     ElMessage.warning('所有视频都未通过发布前检查，请在确认框中查看原因')
   }
 
-  // Cookie 预检（对通过校验视频的账号并集做一次检查）
-  if (appStore.accountCheckMode === 'pre-publish' && validRows.length > 0 && prePublishCheckRef.value) {
-    const seen = new Set()
-    const accountsToCheck = []
+  // Cookie 预检：pre-publish 模式检查全部所选账号；startup 模式仍对当前未登录/异常账号弹出重新登录提示
+  if (validRows.length > 0 && prePublishCheckRef.value) {
+    const selectedAccounts = []
     for (const r of validRows) {
       for (const aid of (videoQueue.value[r.index].publishAccountIds || [])) {
-        if (!seen.has(aid)) {
-          seen.add(aid)
-          const acc = accountStore.accounts.find(a => a.id === aid)
-          if (acc) accountsToCheck.push(acc)
-        }
+        const acc = accountStore.accounts.find(a => a.id === aid)
+        if (acc) selectedAccounts.push(acc)
       }
     }
+    const accountsToCheck = selectAccountsForPrePublishCheck(selectedAccounts, appStore.accountCheckMode)
     if (accountsToCheck.length > 0) {
       const allValid = await prePublishCheckRef.value.open(accountsToCheck)
       if (!allValid) return  // 用户取消或未全部修复
